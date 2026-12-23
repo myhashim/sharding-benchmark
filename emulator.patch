@@ -1,0 +1,671 @@
+diff --git a/build/build.go b/build/build.go
+index 58ea141..6bdfd06 100644
+--- a/build/build.go
++++ b/build/build.go
+@@ -31,3 +31,3 @@ func initConfig(nid, nnm, sid, snm uint64) *params.ChainConfig {
+ 	// init the network layer
+-	networks.InitNetworkTools()
++	networks.InitNetworkTools(sid, nid)
+ 
+@@ -54,3 +54,3 @@ func BuildSupervisor(nnm, snm uint64) {
+ 	}
+-	measureMod = append(measureMod, "Tx_Details")
++	measureMod = append(measureMod, "Tx_Details", "Latency_Summary")
+ 
+diff --git a/consensus_shard/pbft_all/messageHandle.go b/consensus_shard/pbft_all/messageHandle.go
+index 44a20a0..37b5372 100644
+--- a/consensus_shard/pbft_all/messageHandle.go
++++ b/consensus_shard/pbft_all/messageHandle.go
+@@ -183,6 +183,6 @@ func (p *PbftConsensusNode) handlePrepare(content []byte) {
+ 
+-		// if the node has received 2f messages (itself included), and it haven't committed, then it commit
++		// if the node has received a quorum of prepares (itself included) and has not committed, then it commits
+ 		p.lock.Lock()
+ 		defer p.lock.Unlock()
+-		if uint64(cnt) >= 2*p.malicious_nums+1 && !p.isCommitBordcast[string(pmsg.Digest)] {
++		if uint64(cnt) >= p.quorum && !p.isCommitBordcast[string(pmsg.Digest)] {
+ 			p.pl.Plog.Printf("S%dN%d : is going to commit\n", p.ShardID, p.NodeID)
+@@ -239,4 +239,4 @@ func (p *PbftConsensusNode) handleCommit(content []byte) {
+ 
+-	if uint64(cnt) >= 2*p.malicious_nums+1 && !p.isReply[string(cmsg.Digest)] {
+-		p.pl.Plog.Printf("S%dN%d : has received 2f + 1 commits ... \n", p.ShardID, p.NodeID)
++	if uint64(cnt) >= p.quorum && !p.isReply[string(cmsg.Digest)] {
++		p.pl.Plog.Printf("S%dN%d : has received a quorum of commits ... \n", p.ShardID, p.NodeID)
+ 		// if this node is left behind, so it need to requst blocks
+diff --git a/consensus_shard/pbft_all/pbft.go b/consensus_shard/pbft_all/pbft.go
+index 5b2422b..b5ec2cc 100644
+--- a/consensus_shard/pbft_all/pbft.go
++++ b/consensus_shard/pbft_all/pbft.go
+@@ -39,3 +39,4 @@ type PbftConsensusNode struct {
+ 	node_nums       uint64                       // the number of nodes in this pfbt, denoted by N
+-	malicious_nums  uint64                       // f, 3f + 1 = N
++	malicious_nums  uint64                       // f, the largest number of faulty nodes with 3f + 1 <= N
++	quorum          uint64                       // ceil((N+f+1)/2), so that two quorums always share an honest node
+ 
+@@ -48,11 +49,11 @@ type PbftConsensusNode struct {
+ 	// the control message and message checking utils in pbft
+-	sequenceID        uint64                          // the message sequence id of the pbft
+-	stopSignal        atomic.Bool                     // send stop signal
+-	pStop             chan uint64                     // channle for stopping consensus
+-	requestPool       map[string]*message.Request     // RequestHash to Request
+-	cntPrepareConfirm map[string]map[*shard.Node]bool // count the prepare confirm message, [messageHash][Node]bool
+-	cntCommitConfirm  map[string]map[*shard.Node]bool // count the commit confirm message, [messageHash][Node]bool
+-	isCommitBordcast  map[string]bool                 // denote whether the commit is broadcast
+-	isReply           map[string]bool                 // denote whether the message is reply
+-	height2Digest     map[uint64]string               // sequence (block height) -> request, fast read
++	sequenceID        uint64                      // the message sequence id of the pbft
++	stopSignal        atomic.Bool                 // send stop signal
++	pStop             chan uint64                 // channle for stopping consensus
++	requestPool       map[string]*message.Request // RequestHash to Request
++	cntPrepareConfirm map[string]map[uint64]bool  // count the prepare confirm message, [messageHash][Node]bool
++	cntCommitConfirm  map[string]map[uint64]bool  // count the commit confirm message, [messageHash][Node]bool
++	isCommitBordcast  map[string]bool             // denote whether the commit is broadcast
++	isReply           map[string]bool             // denote whether the message is reply
++	height2Digest     map[uint64]string           // sequence (block height) -> request, fast read
+ 
+@@ -114,4 +115,4 @@ func NewPbftNode(shardID, nodeID uint64, pcc *params.ChainConfig, messageHandleT
+ 	p.requestPool = make(map[string]*message.Request)
+-	p.cntPrepareConfirm = make(map[string]map[*shard.Node]bool)
+-	p.cntCommitConfirm = make(map[string]map[*shard.Node]bool)
++	p.cntPrepareConfirm = make(map[string]map[uint64]bool)
++	p.cntCommitConfirm = make(map[string]map[uint64]bool)
+ 	p.isCommitBordcast = make(map[string]bool)
+@@ -119,3 +120,3 @@ func NewPbftNode(shardID, nodeID uint64, pcc *params.ChainConfig, messageHandleT
+ 	p.height2Digest = make(map[uint64]string)
+-	p.malicious_nums = (p.node_nums - 1) / 3
++	p.malicious_nums, p.quorum = QuorumSize(p.node_nums)
+ 
+@@ -253,2 +254,3 @@ func (p *PbftConsensusNode) WaitToStop() {
+ 	p.stopSignal.Store(true)
++	networks.WriteTraffic()
+ 	networks.CloseAllConnInPool()
+diff --git a/consensus_shard/pbft_all/quorum.go b/consensus_shard/pbft_all/quorum.go
+new file mode 100644
+index 0000000..5d819d2
+--- /dev/null
++++ b/consensus_shard/pbft_all/quorum.go
+@@ -0,0 +1,9 @@
++package pbft_all
++
++// QuorumSize returns f, the largest number of faulty nodes that n nodes tolerate,
++// and the quorum q = ceil((n+f+1)/2). Two quorums then share at least f+1 nodes,
++// so they share an honest one. The usual 2f+1 gives this only when n = 3f+1.
++func QuorumSize(n uint64) (f, q uint64) {
++	f = (n - 1) / 3
++	return f, (n + f + 2) / 2
++}
+diff --git a/consensus_shard/pbft_all/quorum_test.go b/consensus_shard/pbft_all/quorum_test.go
+new file mode 100644
+index 0000000..5a4c629
+--- /dev/null
++++ b/consensus_shard/pbft_all/quorum_test.go
+@@ -0,0 +1,20 @@
++package pbft_all
++
++import "testing"
++
++func TestQuorumSize(t *testing.T) {
++	for n, want := range map[uint64]uint64{4: 3, 8: 6, 16: 11, 20: 14, 80: 54, 320: 214} {
++		if _, q := QuorumSize(n); q != want {
++			t.Errorf("n=%d: quorum %d, want %d", n, q, want)
++		}
++	}
++	for n := uint64(4); n <= 400; n++ {
++		f, q := QuorumSize(n)
++		if 2*q < n+f+1 { // two quorums must share more than f nodes
++			t.Errorf("n=%d: unsafe quorum %d", n, q)
++		}
++		if q > n-f { // the honest nodes alone must be able to form a quorum
++			t.Errorf("n=%d: quorum %d cannot be reached", n, q)
++		}
++	}
++}
+diff --git a/consensus_shard/pbft_all/toolFuncs.go b/consensus_shard/pbft_all/toolFuncs.go
+index afd019f..f31de82 100644
+--- a/consensus_shard/pbft_all/toolFuncs.go
++++ b/consensus_shard/pbft_all/toolFuncs.go
+@@ -24,10 +24,10 @@ func (p *PbftConsensusNode) set2DMap(isPrePareConfirm bool, key string, val *sha
+ 		if _, ok := p.cntPrepareConfirm[key]; !ok {
+-			p.cntPrepareConfirm[key] = make(map[*shard.Node]bool)
++			p.cntPrepareConfirm[key] = make(map[uint64]bool)
+ 		}
+-		p.cntPrepareConfirm[key][val] = true
++		p.cntPrepareConfirm[key][val.NodeID] = true
+ 	} else {
+ 		if _, ok := p.cntCommitConfirm[key]; !ok {
+-			p.cntCommitConfirm[key] = make(map[*shard.Node]bool)
++			p.cntCommitConfirm[key] = make(map[uint64]bool)
+ 		}
+-		p.cntCommitConfirm[key][val] = true
++		p.cntCommitConfirm[key][val.NodeID] = true
+ 	}
+diff --git a/consensus_shard/pbft_all/view_change.go b/consensus_shard/pbft_all/view_change.go
+index 56187d8..06ba731 100644
+--- a/consensus_shard/pbft_all/view_change.go
++++ b/consensus_shard/pbft_all/view_change.go
+@@ -54,4 +54,4 @@ func (p *PbftConsensusNode) handleViewChangeMsg(content []byte) {
+ 
+-	// if cnt = 2*f+1, then broadcast newView msg
+-	if len(p.viewChangeMap[vcData]) == 2*int(p.malicious_nums)+1 {
++	// if cnt = quorum, then broadcast newView msg
++	if len(p.viewChangeMap[vcData]) == int(p.quorum) {
+ 		nvmsg := message.NewViewMsg{
+@@ -86,4 +86,4 @@ func (p *PbftConsensusNode) handleNewViewMsg(content []byte) {
+ 
+-	// if cnt = 2*f+1, then step into the next view.
+-	if len(p.newViewMap[vcData]) == 2*int(p.malicious_nums)+1 {
++	// if cnt = quorum, then step into the next view.
++	if len(p.newViewMap[vcData]) == int(p.quorum) {
+ 		p.view.Store(int32(vcData.NextView))
+diff --git a/networks/p2pNetwork.go b/networks/p2pNetwork.go
+index ac60945..8fbd568 100644
+--- a/networks/p2pNetwork.go
++++ b/networks/p2pNetwork.go
+@@ -21,2 +21,3 @@ var connectionPool = make(map[string]net.Conn, 0)
+ var randomDelayGenerator *rand.Rand
++var randomDelayLock sync.Mutex
+ var rateLimiterDownload *rate.Limiter
+@@ -26,3 +27,5 @@ var rateLimiterUpload *rate.Limiter
+ // Init tools.
+-func InitNetworkTools() {
++func InitNetworkTools(shardID, nodeID uint64) {
++	selfShard, selfNode = shardID, nodeID
++	selfAddr = params.IPmap_nodeTable[shardID][nodeID]
+ 	// avoid wrong params.
+@@ -38,4 +41,4 @@ func InitNetworkTools() {
+ 
+-	// generate the random seed.
+-	randomDelayGenerator = rand.New(rand.NewSource(time.Now().UnixMicro()))
++	// Every node draws its own jitter, and the same seed gives the same draws.
++	randomDelayGenerator = rand.New(rand.NewSource(int64(params.Seed)*1_000_003 + int64(shardID%100_000)*1_009 + int64(nodeID)))
+ 	// Limit the download rate
+@@ -51,3 +54,5 @@ func TcpDial(context []byte, addr string) {
+ 		if params.JitterRange != 0 {
++			randomDelayLock.Lock() // rand.Rand is not safe for concurrent use
+ 			thisDelay = randomDelayGenerator.Intn(params.JitterRange) - params.JitterRange/2 + params.Delay
++			randomDelayLock.Unlock()
+ 		}
+@@ -85,3 +90,9 @@ func TcpDial(context []byte, addr string) {
+ 
+-		writeToConn(append(context, '\n'), conn, rateLimiterUpload)
++		// copy the message, because a broadcast shares it between goroutines
++		line := make([]byte, len(context)+1)
++		copy(line, context)
++		line[len(context)] = '\n'
++		if writeToConn(line, conn, rateLimiterUpload) {
++			countTraffic(line, addr)
++		}
+ 	}()
+diff --git a/networks/traffic.go b/networks/traffic.go
+new file mode 100644
+index 0000000..a813176
+--- /dev/null
++++ b/networks/traffic.go
+@@ -0,0 +1,68 @@
++package networks
++
++import (
++	"blockEmulator/params"
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"log"
++	"os"
++	"sync"
++)
++
++const msgTypeLen = 30 // the same length as prefixMSGtypeLen in package message
++
++// Traffic counts the messages of one type that a node has sent.
++type Traffic struct {
++	Messages uint64
++	Bytes    uint64
++}
++
++var (
++	selfShard, selfNode uint64
++	selfAddr            string
++	trafficLock         sync.Mutex
++	// message type -> count. "local" are messages that a node sends to itself.
++	// "supervisor" are measurement reports, which a real system would not send.
++	traffic = map[string]map[string]*Traffic{"network": {}, "local": {}, "supervisor": {}}
++)
++
++func countTraffic(msg []byte, addr string) {
++	name := "unknown"
++	if len(msg) >= msgTypeLen {
++		name = string(bytes.ReplaceAll(msg[:msgTypeLen], []byte{0}, nil))
++	}
++	group := "network"
++	if addr == selfAddr {
++		group = "local"
++	} else if addr == params.SupervisorAddr {
++		group = "supervisor"
++	}
++	trafficLock.Lock()
++	defer trafficLock.Unlock()
++	t, ok := traffic[group][name]
++	if !ok {
++		t = &Traffic{}
++		traffic[group][name] = t
++	}
++	t.Messages++
++	t.Bytes += uint64(len(msg))
++}
++
++// WriteTraffic saves the counts of this node. Each node writes its own file.
++func WriteTraffic() {
++	dir := params.DataWrite_path + "traffic"
++	if err := os.MkdirAll(dir, os.ModePerm); err != nil {
++		log.Println("cannot save the traffic counts", err)
++		return
++	}
++	trafficLock.Lock()
++	defer trafficLock.Unlock()
++	b, err := json.MarshalIndent(map[string]interface{}{"Shard": selfShard, "Node": selfNode, "Sent": traffic}, "", " ")
++	if err == nil {
++		err = os.WriteFile(fmt.Sprintf("%s/S%dN%d.json", dir, selfShard, selfNode), b, 0644)
++	}
++	if err != nil {
++		log.Println("cannot save the traffic counts", err)
++	}
++}
+diff --git a/networks/upload_limit.go b/networks/upload_limit.go
+index b0721ce..4434f4c 100644
+--- a/networks/upload_limit.go
++++ b/networks/upload_limit.go
+@@ -35,3 +35,3 @@ func (w *rateLimitedWriter) Write(p []byte) (int, error) {
+ 
+-func writeToConn(connMsg []byte, conn net.Conn, limiter *rate.Limiter) {
++func writeToConn(connMsg []byte, conn net.Conn, limiter *rate.Limiter) bool {
+ 	// Wrap the connection with rateLimitedWriter
+@@ -43,4 +43,5 @@ func writeToConn(connMsg []byte, conn net.Conn, limiter *rate.Limiter) {
+ 		log.Println("Write error", err)
+-		return
++		return false
+ 	}
++	return true
+ }
+diff --git a/params/global_config.go b/params/global_config.go
+index 8edcfbc..cb8f95d 100644
+--- a/params/global_config.go
++++ b/params/global_config.go
+@@ -50,2 +50,3 @@ var (
+ 	JitterRange int // The jitter range of delay (ms). Jitter follows a uniform distribution. 0 if JitterRange < 0.
++	Seed        int // The seed of every random choice in the emulator.
+ 	Bandwidth   int // The bandwidth limit (Bytes). +inf if bandwidth < 0
+@@ -79,2 +80,3 @@ type globalConfig struct {
+ 	Bandwidth   int `json:"Bandwidth"`
++	Seed        int `json:"Seed"`
+ }
+@@ -128,2 +130,3 @@ func ReadConfigFile() {
+ 	Bandwidth = config.Bandwidth
++	Seed = config.Seed
+ }
+diff --git a/partition/partition_CLPA.go b/partition/partition_CLPA.go
+index ec6f6c2..ec68e80 100644
+--- a/partition/partition_CLPA.go
++++ b/partition/partition_CLPA.go
+@@ -11,2 +11,3 @@ import (
+ 	"math"
++	"sort"
+ 	"strconv"
+@@ -204,3 +205,3 @@ func (cs *CLPAState) Stable_Init_Partition() error {
+ 	cnt := 0
+-	for v := range cs.NetGraph.VertexSet {
++	for _, v := range cs.sortedVertices() {
+ 		cs.PartitionMap[v] = int(cnt) % cs.ShardNum
+@@ -235,4 +236,6 @@ func (cs *CLPAState) CLPA_Partition() (map[string]uint64, int) {
+ 	updateTreshold := make(map[string]int)
++	// Go visits maps in a random order, so the vertices are sorted to make the result repeatable.
++	order := cs.sortedVertices()
+ 	for iter := 0; iter < cs.MaxIterations; iter += 1 { // 第一层循环控制算法次数，constraint
+-		for v := range cs.NetGraph.VertexSet {
++		for _, v := range order {
+ 			if updateTreshold[v.Addr] >= 50 {
+@@ -275,2 +278,11 @@ func (cs *CLPAState) CLPA_Partition() (map[string]uint64, int) {
+ 
++func (cs *CLPAState) sortedVertices() []Vertex {
++	order := make([]Vertex, 0, len(cs.NetGraph.VertexSet))
++	for v := range cs.NetGraph.VertexSet {
++		order = append(order, v)
++	}
++	sort.Slice(order, func(i, j int) bool { return order[i].Addr < order[j].Addr })
++	return order
++}
++
+ func (cs *CLPAState) EraseEdges() {
+diff --git a/partition/repeatable_test.go b/partition/repeatable_test.go
+new file mode 100644
+index 0000000..41a78b1
+--- /dev/null
++++ b/partition/repeatable_test.go
+@@ -0,0 +1,37 @@
++package partition
++
++import (
++	"fmt"
++	"io"
++	"math/rand"
++	"os"
++	"reflect"
++	"testing"
++
++	"blockEmulator/params"
++)
++
++func TestCLPAIsRepeatable(t *testing.T) {
++	params.ShardNum = 8
++	null, _ := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
++	old := os.Stdout
++	os.Stdout = null
++	defer func() { os.Stdout = old }()
++	fmt.Fprint(io.Discard)
++	run := func() (map[string]uint64, int) {
++		r := rand.New(rand.NewSource(1))
++		cs := new(CLPAState)
++		cs.Init_CLPAState(0.5, 100, 8)
++		for i := 0; i < 4000; i++ {
++			a, b := r.Intn(800), r.Intn(800)
++			cs.AddEdge(Vertex{fmt.Sprintf("%040x", a*7919)}, Vertex{fmt.Sprintf("%040x", b*7919)})
++		}
++		return cs.CLPA_Partition()
++	}
++	m, c := run()
++	for i := 0; i < 5; i++ {
++		if m2, c2 := run(); c2 != c || !reflect.DeepEqual(m, m2) {
++			t.Fatalf("run %d differs: %d and %d cross-shard edges", i, c, c2)
++		}
++	}
++}
+diff --git a/supervisor/committee/committee_broker.go b/supervisor/committee/committee_broker.go
+index d0e4d8a..9bd453e 100644
+--- a/supervisor/committee/committee_broker.go
++++ b/supervisor/committee/committee_broker.go
+@@ -97,8 +97,33 @@ func (bcm *BrokerCommitteeMod) txSending(txlist []*core.Transaction) {
+ 		tx := txlist[idx]
+-		sendersid := bcm.fetchModifiedMap(tx.Sender)
++		tx.Time = time.Now() // latency starts when the client sends, not when the file is read
++		sendersid := bcm.shardOf(tx)
++		sendToShard[sendersid] = append(sendToShard[sendersid], tx)
++	}
++}
++
++// shardOf returns the shard that must process tx first.
++func (bcm *BrokerCommitteeMod) shardOf(tx *core.Transaction) uint64 {
++	if bcm.broker.IsBroker(tx.Sender) {
++		return bcm.fetchModifiedMap(tx.Recipient)
++	}
++	return bcm.fetchModifiedMap(tx.Sender)
++}
+ 
+-		if bcm.broker.IsBroker(tx.Sender) {
+-			sendersid = bcm.fetchModifiedMap(tx.Recipient)
++// txForward passes on the second halves of broker transactions at once. They are part of
++// the protocol and not new client load, so the client rate limit must not delay them.
++func (bcm *BrokerCommitteeMod) txForward(txs []*core.Transaction) {
++	sendToShard := make(map[uint64][]*core.Transaction)
++	for _, tx := range txs {
++		sid := bcm.shardOf(tx)
++		sendToShard[sid] = append(sendToShard[sid], tx)
++	}
++	for sid := uint64(0); sid < uint64(params.ShardNum); sid++ {
++		if len(sendToShard[sid]) == 0 {
++			continue
+ 		}
+-		sendToShard[sendersid] = append(sendToShard[sendersid], tx)
++		itByte, err := json.Marshal(message.InjectTxs{Txs: sendToShard[sid], ToShardID: sid})
++		if err != nil {
++			log.Panic(err)
++		}
++		networks.TcpDial(message.MergeMessage(message.CInject, itByte), bcm.IpNodeTable[sid][0])
+ 	}
+@@ -195,2 +220,3 @@ func (bcm *BrokerCommitteeMod) dealTxByBroker(txs []*core.Transaction) (itxs []*
+ 			brokerRawMegs = append(brokerRawMegs, brokerRawMeg)
++			itxs = append(itxs, nil) // keeps the place of the first half
+ 		} else {
+@@ -203,4 +229,12 @@ func (bcm *BrokerCommitteeMod) dealTxByBroker(txs []*core.Transaction) (itxs []*
+ 	}
++	// Put each first half where its original transaction was, so that relay and broker
++	// processing receive the workload in the same order and at the same rate.
+ 	if len(brokerRawMegs) != 0 {
+-		bcm.handleBrokerRawMag(brokerRawMegs)
++		tx1s, next := bcm.handleBrokerRawMag(brokerRawMegs), 0
++		for i, tx := range itxs {
++			if tx == nil {
++				itxs[i] = tx1s[next]
++				next++
++			}
++		}
+ 	}
+@@ -209,3 +243,3 @@ func (bcm *BrokerCommitteeMod) dealTxByBroker(txs []*core.Transaction) (itxs []*
+ 
+-func (bcm *BrokerCommitteeMod) handleBrokerType1Mes(brokerType1Megs []*message.BrokerType1Meg) {
++func (bcm *BrokerCommitteeMod) handleBrokerType1Mes(brokerType1Megs []*message.BrokerType1Meg) []*core.Transaction {
+ 	tx1s := make([]*core.Transaction, 0)
+@@ -227,4 +261,4 @@ func (bcm *BrokerCommitteeMod) handleBrokerType1Mes(brokerType1Megs []*message.B
+ 	}
+-	bcm.txSending(tx1s)
+ 	fmt.Println("BrokerType1Mes received by shard,  add brokerTx1 len ", len(tx1s))
++	return tx1s
+ }
+@@ -250,3 +284,3 @@ func (bcm *BrokerCommitteeMod) handleBrokerType2Mes(brokerType2Megs []*message.B
+ 	}
+-	bcm.txSending(tx2s)
++	bcm.txForward(tx2s)
+ 	fmt.Println("broker tx2 add to pool len ", len(tx2s))
+@@ -264,3 +298,3 @@ func (bcm *BrokerCommitteeMod) getBrokerRawMagDigest(r *message.BrokerRawMeg) []
+ 
+-func (bcm *BrokerCommitteeMod) handleBrokerRawMag(brokerRawMags []*message.BrokerRawMeg) {
++func (bcm *BrokerCommitteeMod) handleBrokerRawMag(brokerRawMags []*message.BrokerRawMeg) []*core.Transaction {
+ 	b := bcm.broker
+@@ -279,3 +313,3 @@ func (bcm *BrokerCommitteeMod) handleBrokerRawMag(brokerRawMags []*message.Broke
+ 	bcm.brokerModuleLock.Unlock()
+-	bcm.handleBrokerType1Mes(brokerType1Mags)
++	return bcm.handleBrokerType1Mes(brokerType1Mags)
+ }
+diff --git a/supervisor/committee/committee_clpa.go b/supervisor/committee/committee_clpa.go
+index 605769d..8f976a6 100644
+--- a/supervisor/committee/committee_clpa.go
++++ b/supervisor/committee/committee_clpa.go
+@@ -99,2 +99,3 @@ func (ccm *CLPACommitteeModule) txSending(txlist []*core.Transaction) {
+ 		tx := txlist[idx]
++		tx.Time = time.Now() // latency starts when the client sends, not when the file is read
+ 		sendersid := ccm.fetchModifiedMap(tx.Sender)
+diff --git a/supervisor/committee/committee_clpa_broker.go b/supervisor/committee/committee_clpa_broker.go
+index ca1c991..8469962 100644
+--- a/supervisor/committee/committee_clpa_broker.go
++++ b/supervisor/committee/committee_clpa_broker.go
+@@ -130,11 +130,35 @@ func (ccm *CLPACommitteeMod_Broker) txSending(txlist []*core.Transaction) {
+ 		tx := txlist[idx]
+-		ccm.clpaLock.Lock()
+-		sendersid := ccm.fetchModifiedMap(tx.Sender)
++		tx.Time = time.Now() // latency starts when the client sends, not when the file is read
++		sendersid := ccm.shardOf(tx)
++		sendToShard[sendersid] = append(sendToShard[sendersid], tx)
++	}
++}
+ 
+-		if ccm.broker.IsBroker(tx.Sender) {
+-			sendersid = ccm.fetchModifiedMap(tx.Recipient)
+-		}
++// shardOf returns the shard that must process tx first.
++func (ccm *CLPACommitteeMod_Broker) shardOf(tx *core.Transaction) uint64 {
++	ccm.clpaLock.Lock()
++	defer ccm.clpaLock.Unlock()
++	if ccm.broker.IsBroker(tx.Sender) {
++		return ccm.fetchModifiedMap(tx.Recipient)
++	}
++	return ccm.fetchModifiedMap(tx.Sender)
++}
+ 
+-		ccm.clpaLock.Unlock()
+-		sendToShard[sendersid] = append(sendToShard[sendersid], tx)
++// txForward passes on the second halves of broker transactions at once. They are part of
++// the protocol and not new client load, so the client rate limit must not delay them.
++func (ccm *CLPACommitteeMod_Broker) txForward(txs []*core.Transaction) {
++	sendToShard := make(map[uint64][]*core.Transaction)
++	for _, tx := range txs {
++		sid := ccm.shardOf(tx)
++		sendToShard[sid] = append(sendToShard[sid], tx)
++	}
++	for sid := uint64(0); sid < uint64(params.ShardNum); sid++ {
++		if len(sendToShard[sid]) == 0 {
++			continue
++		}
++		itByte, err := json.Marshal(message.InjectTxs{Txs: sendToShard[sid], ToShardID: sid})
++		if err != nil {
++			log.Panic(err)
++		}
++		networks.TcpDial(message.MergeMessage(message.CInject, itByte), ccm.IpNodeTable[sid][0])
+ 	}
+@@ -321,2 +345,3 @@ func (ccm *CLPACommitteeMod_Broker) dealTxByBroker(txs []*core.Transaction) (itx
+ 			brokerRawMegs = append(brokerRawMegs, brokerRawMeg)
++			itxs = append(itxs, nil) // keeps the place of the first half
+ 		} else {
+@@ -329,4 +354,12 @@ func (ccm *CLPACommitteeMod_Broker) dealTxByBroker(txs []*core.Transaction) (itx
+ 	}
++	// Put each first half where its original transaction was, so that relay and broker
++	// processing receive the workload in the same order and at the same rate.
+ 	if len(brokerRawMegs) != 0 {
+-		ccm.handleBrokerRawMag(brokerRawMegs)
++		tx1s, next := ccm.handleBrokerRawMag(brokerRawMegs), 0
++		for i, tx := range itxs {
++			if tx == nil {
++				itxs[i] = tx1s[next]
++				next++
++			}
++		}
+ 	}
+@@ -335,3 +368,3 @@ func (ccm *CLPACommitteeMod_Broker) dealTxByBroker(txs []*core.Transaction) (itx
+ 
+-func (ccm *CLPACommitteeMod_Broker) handleBrokerType1Mes(brokerType1Megs []*message.BrokerType1Meg) {
++func (ccm *CLPACommitteeMod_Broker) handleBrokerType1Mes(brokerType1Megs []*message.BrokerType1Meg) []*core.Transaction {
+ 	tx1s := make([]*core.Transaction, 0)
+@@ -353,4 +386,4 @@ func (ccm *CLPACommitteeMod_Broker) handleBrokerType1Mes(brokerType1Megs []*mess
+ 	}
+-	ccm.txSending(tx1s)
+ 	fmt.Println("BrokerType1Mes received by shard,  add brokerTx1 len ", len(tx1s))
++	return tx1s
+ }
+@@ -376,3 +409,3 @@ func (ccm *CLPACommitteeMod_Broker) handleBrokerType2Mes(brokerType2Megs []*mess
+ 	}
+-	ccm.txSending(tx2s)
++	ccm.txForward(tx2s)
+ 	fmt.Println("broker tx2 add to pool len ", len(tx2s))
+@@ -390,3 +423,3 @@ func (ccm *CLPACommitteeMod_Broker) getBrokerRawMagDigest(r *message.BrokerRawMe
+ 
+-func (ccm *CLPACommitteeMod_Broker) handleBrokerRawMag(brokerRawMags []*message.BrokerRawMeg) {
++func (ccm *CLPACommitteeMod_Broker) handleBrokerRawMag(brokerRawMags []*message.BrokerRawMeg) []*core.Transaction {
+ 	b := ccm.broker
+@@ -406,3 +439,3 @@ func (ccm *CLPACommitteeMod_Broker) handleBrokerRawMag(brokerRawMags []*message.
+ 	ccm.brokerModuleLock.Unlock()
+-	ccm.handleBrokerType1Mes(brokerType1Mags)
++	return ccm.handleBrokerType1Mes(brokerType1Mags)
+ }
+diff --git a/supervisor/committee/committee_relay.go b/supervisor/committee/committee_relay.go
+index 323b256..23b67c8 100644
+--- a/supervisor/committee/committee_relay.go
++++ b/supervisor/committee/committee_relay.go
+@@ -83,2 +83,3 @@ func (rthm *RelayCommitteeModule) txSending(txlist []*core.Transaction) {
+ 		tx := txlist[idx]
++		tx.Time = time.Now() // latency starts when the client sends, not when the file is read
+ 		sendersid := uint64(utils.Addr2Shard(tx.Sender))
+diff --git a/supervisor/measure/measure_LatencySummary.go b/supervisor/measure/measure_LatencySummary.go
+new file mode 100644
+index 0000000..e86e124
+--- /dev/null
++++ b/supervisor/measure/measure_LatencySummary.go
+@@ -0,0 +1,55 @@
++package measure
++
++import (
++	"math"
++	"sort"
++	"strconv"
++)
++
++// LatencySummary reports the latency of each original transaction, from the moment
++// the client sends it until its last part is committed. The same definition is used
++// for relay and broker processing.
++type LatencySummary struct{ *TestTxDetail }
++
++func NewLatencySummary() *LatencySummary { return &LatencySummary{NewTestTxDetail()} }
++
++func (l *LatencySummary) OutputMetricName() string { return "Latency_Summary" }
++
++func (l *LatencySummary) OutputRecord() ([]float64, float64) {
++	ms, unfinished := make([]float64, 0, len(l.txHash2DetailTime)), 0
++	for _, d := range l.txHash2DetailTime {
++		if d.TxCommitTimestamp.IsZero() || d.TxProposeTimestamp.IsZero() {
++			unfinished++
++			continue
++		}
++		ms = append(ms, float64(d.TxCommitTimestamp.Sub(d.TxProposeTimestamp).Milliseconds()))
++	}
++	sort.Float64s(ms)
++	sum := 0.0
++	for _, v := range ms {
++		sum += v
++	}
++	mean := math.NaN()
++	if len(ms) > 0 {
++		mean = sum / float64(len(ms))
++	}
++	res := []float64{mean, Percentile(ms, 50), Percentile(ms, 95), Percentile(ms, 99)}
++	row := []string{strconv.Itoa(len(ms)), strconv.Itoa(unfinished)}
++	for _, v := range res {
++		row = append(row, strconv.FormatFloat(v, 'f', 1, 64))
++	}
++	WriteMetricsToCSV(l.OutputMetricName(), []string{"Confirmed txs", "Seen but unfinished txs", "Mean latency (ms)", "P50 (ms)", "P95 (ms)", "P99 (ms)"}, [][]string{row})
++	return res, mean
++}
++
++// Percentile uses the nearest-rank rule on sorted values.
++func Percentile(sorted []float64, p float64) float64 {
++	if len(sorted) == 0 {
++		return math.NaN()
++	}
++	i := int(math.Ceil(p / 100 * float64(len(sorted))))
++	if i < 1 {
++		i = 1
++	}
++	return sorted[i-1]
++}
+diff --git a/supervisor/measure/percentile_test.go b/supervisor/measure/percentile_test.go
+new file mode 100644
+index 0000000..fdc6dee
+--- /dev/null
++++ b/supervisor/measure/percentile_test.go
+@@ -0,0 +1,18 @@
++package measure
++
++import "testing"
++
++func TestPercentile(t *testing.T) {
++	v := make([]float64, 100)
++	for i := range v {
++		v[i] = float64(i + 1)
++	}
++	for p, want := range map[float64]float64{50: 50, 95: 95, 99: 99, 100: 100} {
++		if got := Percentile(v, p); got != want {
++			t.Errorf("P%v = %v, want %v", p, got, want)
++		}
++	}
++	if got := Percentile([]float64{7}, 95); got != 7 {
++		t.Errorf("one value: %v", got)
++	}
++}
+diff --git a/supervisor/supervisor.go b/supervisor/supervisor.go
+index 0f2a908..378dce5 100644
+--- a/supervisor/supervisor.go
++++ b/supervisor/supervisor.go
+@@ -86,2 +86,4 @@ func (d *Supervisor) NewSupervisor(ip string, pcc *params.ChainConfig, committee
+ 			d.testMeasureMods = append(d.testMeasureMods, measure.NewTestTxNumCount_Broker())
++		case "Latency_Summary":
++			d.testMeasureMods = append(d.testMeasureMods, measure.NewLatencySummary())
+ 		case "Tx_Details":
+@@ -199,2 +201,3 @@ func (d *Supervisor) CloseSupervisor() {
+ 	}
++	networks.WriteTraffic()
+ 	networks.CloseAllConnInPool()
