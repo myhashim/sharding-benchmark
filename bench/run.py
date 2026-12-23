@@ -10,8 +10,9 @@ a.add_argument("--binary", required=True); a.add_argument("--method", choices=ME
 a.add_argument("--shards", type=int, required=True); a.add_argument("--nodes", type=int, required=True)
 a.add_argument("--data", default="selectedTxs_300K.csv"); a.add_argument("--txs", type=int, default=80000)
 a.add_argument("--rate", type=int, default=2000); a.add_argument("--seed", type=int, default=1)
+a.add_argument("--slow", type=int, default=1, help="stretch the emulated clock by this factor")
 a.add_argument("--set", action="append", default=[], help="extra emulator setting, for example Delay=50")
-a.add_argument("--limit", type=int, default=1500, help="stop after this many seconds"); a.add_argument("--out", required=True)
+a.add_argument("--limit", type=int, default=1500, help="stop after this many emulated seconds"); a.add_argument("--out", required=True)
 a = a.parse_args()
 here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 binary, data, out = map(os.path.abspath, (a.binary, a.data, a.out))
@@ -19,7 +20,7 @@ if os.path.exists(out): sys.exit(f"{out} already exists")
 os.makedirs(out)
 
 cfg = json.load(open(f"{here}/paramsConfig.json"))
-cfg.update(ConsensusMethod=METHODS[a.method], TotalDataSize=a.txs, InjectSpeed=a.rate, DatasetFile=data, Seed=a.seed)
+cfg.update(ConsensusMethod=METHODS[a.method], TotalDataSize=a.txs, InjectSpeed=a.rate, DatasetFile=data, Seed=a.seed, Slowdown=a.slow)
 for kv in a.set:
     k, v = kv.split("=")
     if k not in cfg: sys.exit(f"unknown setting {k}")
@@ -45,7 +46,7 @@ t0 = time.time()
 nodes = [start(["-s", str(s), "-n", str(n)]) for s in range(a.shards) for n in range(a.nodes)]
 sup = start(["-c"])
 busy, stolen, mem, last, crashed = [], [], [], cpu_times(), 0
-while sup.poll() is None and time.time() - t0 < a.limit:
+while sup.poll() is None and time.time() - t0 < a.limit * a.slow:
     time.sleep(1)
     now = cpu_times(); d = [x - y for x, y in zip(now, last)]; last = now
     busy.append(1 - d[1] / max(d[0], 1)); stolen.append(d[2] / max(d[0], 1)); mem.append(mem_used())
@@ -57,7 +58,7 @@ for p in nodes + [sup]:
     if p.poll() is None: p.kill()
     p.wait()
 
-r = dict(method=a.method, shards=a.shards, nodes=a.nodes, txs=a.txs, rate=a.rate, seed=a.seed, settings=" ".join(a.set),
+r = dict(method=a.method, shards=a.shards, nodes=a.nodes, txs=a.txs, rate=a.rate, seed=a.seed, slow=a.slow, settings=" ".join(a.set),
          finished=finished, crashed=crashed, seconds=round(time.time() - t0), cores=os.cpu_count(),
          cpu=next((l.split(":")[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), platform.machine()),
          cpu_mean=round(sum(busy)/len(busy), 3), cpu_over_90=round(sum(b > .9 for b in busy)/len(busy), 3),
@@ -65,14 +66,15 @@ r = dict(method=a.method, shards=a.shards, nodes=a.nodes, txs=a.txs, rate=a.rate
 def table(name):
     f = glob.glob(f"{out}/expTest/result/**/{name}.csv", recursive=True)
     return list(csv.DictReader(open(f[0]))) if f else []
+# Times are divided by the slowdown, so they are in emulated seconds. "seconds" above is real time.
 # Throughput and latency come from the record of every transaction, defined the same way for all designs.
-tx = [(int(x["Tx propose timestamp"]), int(x["Tx finally commit timestamp"])) for x in table("Tx_Details")
+tx = [(int(x["Tx propose timestamp"]) / a.slow, int(x["Tx finally commit timestamp"]) / a.slow) for x in table("Tx_Details")
       if x["Tx propose timestamp"] and x["Tx finally commit timestamp"]]
 if tx:
     lat = sorted(c - p for p, c in tx); q = lambda p: lat[max(0, -(-len(lat) * p // 100) - 1)]
     span = (max(c for _, c in tx) - min(p for p, _ in tx)) / 1000
     r.update(confirmed=len(tx), tps=round(len(tx)/span, 1), latency_mean_s=round(sum(lat)/len(lat)/1000, 2),
-             latency_p50_s=q(50)/1000, latency_p95_s=q(95)/1000, latency_p99_s=q(99)/1000)
+             latency_p50_s=round(q(50)/1000, 3), latency_p95_s=round(q(95)/1000, 3), latency_p99_s=round(q(99)/1000, 3))
 for f in glob.glob(f"{out}/expTest/result/traffic/*.json"):
     s = json.load(open(f))
     if s["Shard"] == 2147483647 or s["Shard"] >= a.shards: continue
