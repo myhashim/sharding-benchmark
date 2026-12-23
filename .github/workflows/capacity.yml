@@ -1,0 +1,38 @@
+name: Capacity check
+# Checks that a standard GitHub machine can emulate 64 validators without being the bottleneck.
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        size: ["4 16", "8 8", "16 4"]
+        method: [Relay, CLPA_Broker]
+        repeat: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: "1.22.5", cache: false }
+      - run: bash setup.sh
+      - name: Run
+        working-directory: emulator
+        env: { SIZE: "${{ matrix.size }}", METHOD: "${{ matrix.method }}" }
+        run: |
+          read -r S N <<< "$SIZE"
+          python3 bench/run.py --binary ./emulator.bin --method "$METHOD" --shards "$S" --nodes "$N" --out out
+          { echo '```json'; cat out/summary.json; echo; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Set names
+        if: always()
+        env: { SIZE: "${{ matrix.size }}" }
+        run: echo "TAG=${SIZE/ /x}" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: capacity-${{ env.TAG }}-${{ matrix.method }}-${{ matrix.repeat }}
+          path: |
+            emulator/out/summary.json
+            emulator/out/log.txt
