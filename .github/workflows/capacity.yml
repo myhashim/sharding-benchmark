@@ -1,12 +1,28 @@
 name: Capacity check
 # Checks that a standard GitHub machine can emulate 64 validators without being the bottleneck.
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      slow:
+        description: Slowdown of the emulated clock
+        default: "4"
 permissions:
   contents: read
 jobs:
-  run:
+  build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: "1.22.5", cache: false }
+      - run: bash setup.sh
+      - run: tar czf emulator.tgz emulator/{emulator.bin,bench,broker,paramsConfig.json,selectedTxs_300K.csv}
+      - uses: actions/upload-artifact@v4
+        with: { name: emulator, path: emulator.tgz }
+  run:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -14,16 +30,15 @@ jobs:
         method: [Relay, CLPA_Broker]
         repeat: [1, 2]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with: { go-version: "1.22.5", cache: false }
-      - run: bash setup.sh
+      - uses: actions/download-artifact@v4
+        with: { name: emulator }
+      - run: tar xzf emulator.tgz
       - name: Run
         working-directory: emulator
-        env: { SIZE: "${{ matrix.size }}", METHOD: "${{ matrix.method }}" }
+        env: { SIZE: "${{ matrix.size }}", METHOD: "${{ matrix.method }}", SLOW: "${{ inputs.slow }}" }
         run: |
           read -r S N <<< "$SIZE"
-          python3 bench/run.py --binary ./emulator.bin --method "$METHOD" --shards "$S" --nodes "$N" --out out
+          python3 bench/run.py --binary ./emulator.bin --method "$METHOD" --shards "$S" --nodes "$N" --slow "$SLOW" --out out
           { echo '```json'; cat out/summary.json; echo; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Set names
         if: always()
