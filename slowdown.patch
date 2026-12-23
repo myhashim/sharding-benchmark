@@ -1,0 +1,198 @@
+diff --git a/build/build.go b/build/build.go
+index 6bdfd06..1a0a5df 100644
+--- a/build/build.go
++++ b/build/build.go
+@@ -59,3 +59,3 @@ func BuildSupervisor(nnm, snm uint64) {
+ 	go lsn.TcpListen()
+-	time.Sleep(5000 * time.Millisecond)
++	time.Sleep(params.Scaled(5000 * time.Millisecond))
+ 	lsn.SupervisorTxHandling()
+diff --git a/consensus_shard/pbft_all/messageHandle.go b/consensus_shard/pbft_all/messageHandle.go
+index 37b5372..a97edb1 100644
+--- a/consensus_shard/pbft_all/messageHandle.go
++++ b/consensus_shard/pbft_all/messageHandle.go
+@@ -16,3 +16,3 @@ func (p *PbftConsensusNode) Propose() {
+ 	// wait other nodes to start TCPlistening, sleep 5 sec.
+-	time.Sleep(5 * time.Second)
++	time.Sleep(params.Scaled(5 * time.Second))
+ 
+@@ -26,3 +26,3 @@ func (p *PbftConsensusNode) Propose() {
+ 			for p.pbftStage.Load() != 1 {
+-				time.Sleep(time.Millisecond * 100)
++				time.Sleep(params.Scaled(time.Millisecond * 100))
+ 			}
+@@ -35,3 +35,3 @@ func (p *PbftConsensusNode) Propose() {
+ 		for {
+-			time.Sleep(time.Second)
++			time.Sleep(params.Scaled(time.Second))
+ 			if time.Now().UnixMilli()-p.lastCommitTime.Load() > int64(params.PbftViewChangeTimeOut) {
+diff --git a/consensus_shard/pbft_all/pbft.go b/consensus_shard/pbft_all/pbft.go
+index b5ec2cc..6a44e85 100644
+--- a/consensus_shard/pbft_all/pbft.go
++++ b/consensus_shard/pbft_all/pbft.go
+@@ -124,3 +124,3 @@ func NewPbftNode(shardID, nodeID uint64, pcc *params.ChainConfig, messageHandleT
+ 	p.view.Store(0)
+-	p.lastCommitTime.Store(time.Now().Add(time.Second * 5).UnixMilli())
++	p.lastCommitTime.Store(time.Now().Add(params.Scaled(time.Second * 5)).UnixMilli())
+ 	p.viewChangeMap = make(map[ViewChangeData]map[uint64]bool)
+diff --git a/consensus_shard/pbft_all/pbftInside_modCLPABroker.go b/consensus_shard/pbft_all/pbftInside_modCLPABroker.go
+index 2b1a5d3..ee08739 100644
+--- a/consensus_shard/pbft_all/pbftInside_modCLPABroker.go
++++ b/consensus_shard/pbft_all/pbftInside_modCLPABroker.go
+@@ -25,3 +25,3 @@ func (cphm *CLPAPbftInsideExtraHandleMod_forBroker) HandleinPropose() (bool, *me
+ 		for !cphm.getPartitionReady() {
+-			time.Sleep(time.Second)
++			time.Sleep(params.Scaled(time.Second))
+ 		}
+@@ -31,3 +31,3 @@ func (cphm *CLPAPbftInsideExtraHandleMod_forBroker) HandleinPropose() (bool, *me
+ 		for !cphm.getCollectOver() {
+-			time.Sleep(time.Second)
++			time.Sleep(params.Scaled(time.Second))
+ 		}
+diff --git a/consensus_shard/pbft_all/pbftInside_moduleCLPA.go b/consensus_shard/pbft_all/pbftInside_moduleCLPA.go
+index 3a718f8..6b21b65 100644
+--- a/consensus_shard/pbft_all/pbftInside_moduleCLPA.go
++++ b/consensus_shard/pbft_all/pbftInside_moduleCLPA.go
+@@ -25,3 +25,3 @@ func (cphm *CLPAPbftInsideExtraHandleMod) HandleinPropose() (bool, *message.Requ
+ 		for !cphm.getPartitionReady() {
+-			time.Sleep(time.Second)
++			time.Sleep(params.Scaled(time.Second))
+ 		}
+@@ -31,3 +31,3 @@ func (cphm *CLPAPbftInsideExtraHandleMod) HandleinPropose() (bool, *message.Requ
+ 		for !cphm.getCollectOver() {
+-			time.Sleep(time.Second)
++			time.Sleep(params.Scaled(time.Second))
+ 		}
+diff --git a/networks/p2pNetwork.go b/networks/p2pNetwork.go
+index 8fbd568..e09c911 100644
+--- a/networks/p2pNetwork.go
++++ b/networks/p2pNetwork.go
+@@ -44,5 +44,5 @@ func InitNetworkTools(shardID, nodeID uint64) {
+ 	// Limit the download rate
+-	rateLimiterDownload = rate.NewLimiter(rate.Limit(params.Bandwidth), params.Bandwidth)
++	rateLimiterDownload = rate.NewLimiter(rate.Limit(float64(params.Bandwidth)/float64(params.Slowdown)), params.Bandwidth)
+ 	// Limit the upload rate
+-	rateLimiterUpload = rate.NewLimiter(rate.Limit(params.Bandwidth), params.Bandwidth)
++	rateLimiterUpload = rate.NewLimiter(rate.Limit(float64(params.Bandwidth)/float64(params.Slowdown)), params.Bandwidth)
+ }
+@@ -58,3 +58,3 @@ func TcpDial(context []byte, addr string) {
+ 		}
+-		time.Sleep(time.Millisecond * time.Duration(thisDelay))
++		time.Sleep(params.Scaled(time.Millisecond * time.Duration(thisDelay)))
+ 
+diff --git a/params/global_config.go b/params/global_config.go
+index cb8f95d..b896d62 100644
+--- a/params/global_config.go
++++ b/params/global_config.go
+@@ -81,2 +81,3 @@ type globalConfig struct {
+ 	Seed        int `json:"Seed"`
++	Slowdown    int `json:"Slowdown"`
+ }
+@@ -131,2 +132,10 @@ func ReadConfigFile() {
+ 	Seed = config.Seed
++
++	// slow the clock. The delay and jitter are scaled when they are used.
++	if config.Slowdown > 1 {
++		Slowdown = config.Slowdown
++	}
++	Block_Interval *= Slowdown
++	PbftViewChangeTimeOut *= Slowdown
++	ReconfigTimeGap *= Slowdown
+ }
+diff --git a/params/slowdown.go b/params/slowdown.go
+new file mode 100644
+index 0000000..a0a67af
+--- /dev/null
++++ b/params/slowdown.go
+@@ -0,0 +1,11 @@
++package params
++
++import "time"
++
++// Slowdown stretches the emulated clock. With Slowdown = 4 every wait lasts four times longer and the
++// bandwidth is four times lower, so the machine has four times longer for the same computation.
++// Divide measured times by Slowdown to get emulated time.
++var Slowdown = 1
++
++// Scaled converts emulated time to real time.
++func Scaled(d time.Duration) time.Duration { return d * time.Duration(Slowdown) }
+diff --git a/supervisor/committee/committee_broker.go b/supervisor/committee/committee_broker.go
+index 9bd453e..3085361 100644
+--- a/supervisor/committee/committee_broker.go
++++ b/supervisor/committee/committee_broker.go
+@@ -91,3 +91,3 @@ func (bcm *BrokerCommitteeMod) txSending(txlist []*core.Transaction) {
+ 			sendToShard = make(map[uint64][]*core.Transaction)
+-			time.Sleep(time.Second)
++			time.Sleep(params.Scaled(time.Second))
+ 		}
+diff --git a/supervisor/committee/committee_clpa.go b/supervisor/committee/committee_clpa.go
+index 8f976a6..f61d523 100644
+--- a/supervisor/committee/committee_clpa.go
++++ b/supervisor/committee/committee_clpa.go
+@@ -93,3 +93,3 @@ func (ccm *CLPACommitteeModule) txSending(txlist []*core.Transaction) {
+ 			sendToShard = make(map[uint64][]*core.Transaction)
+-			time.Sleep(time.Second)
++			time.Sleep(params.Scaled(time.Second))
+ 		}
+@@ -155,3 +155,3 @@ func (ccm *CLPACommitteeModule) MsgSendingControl() {
+ 			for atomic.LoadInt32(&ccm.curEpoch) != int32(clpaCnt) {
+-				time.Sleep(time.Second)
++				time.Sleep(params.Scaled(time.Second))
+ 			}
+@@ -168,3 +168,3 @@ func (ccm *CLPACommitteeModule) MsgSendingControl() {
+ 	for !ccm.Ss.GapEnough() { // wait all txs to be handled
+-		time.Sleep(time.Second)
++		time.Sleep(params.Scaled(time.Second))
+ 		if params.ShardNum > 1 && time.Since(ccm.clpaLastRunningTime) >= time.Duration(ccm.clpaFreq)*time.Second {
+@@ -181,3 +181,3 @@ func (ccm *CLPACommitteeModule) MsgSendingControl() {
+ 			for atomic.LoadInt32(&ccm.curEpoch) != int32(clpaCnt) {
+-				time.Sleep(time.Second)
++				time.Sleep(params.Scaled(time.Second))
+ 			}
+diff --git a/supervisor/committee/committee_clpa_broker.go b/supervisor/committee/committee_clpa_broker.go
+index 8469962..4766d95 100644
+--- a/supervisor/committee/committee_clpa_broker.go
++++ b/supervisor/committee/committee_clpa_broker.go
+@@ -124,3 +124,3 @@ func (ccm *CLPACommitteeMod_Broker) txSending(txlist []*core.Transaction) {
+ 			sendToShard = make(map[uint64][]*core.Transaction)
+-			time.Sleep(time.Second)
++			time.Sleep(params.Scaled(time.Second))
+ 		}
+@@ -220,3 +220,3 @@ func (ccm *CLPACommitteeMod_Broker) MsgSendingControl() {
+ 			for atomic.LoadInt32(&ccm.curEpoch) != int32(clpaCnt) {
+-				time.Sleep(time.Second)
++				time.Sleep(params.Scaled(time.Second))
+ 			}
+@@ -233,3 +233,3 @@ func (ccm *CLPACommitteeMod_Broker) MsgSendingControl() {
+ 	for !ccm.Ss.GapEnough() { // wait all txs to be handled
+-		time.Sleep(time.Second)
++		time.Sleep(params.Scaled(time.Second))
+ 		if params.ShardNum > 1 && time.Since(ccm.clpaLastRunningTime) >= time.Duration(ccm.clpaFreq)*time.Second {
+@@ -247,3 +247,3 @@ func (ccm *CLPACommitteeMod_Broker) MsgSendingControl() {
+ 			for atomic.LoadInt32(&ccm.curEpoch) != int32(clpaCnt) {
+-				time.Sleep(time.Second)
++				time.Sleep(params.Scaled(time.Second))
+ 			}
+diff --git a/supervisor/committee/committee_relay.go b/supervisor/committee/committee_relay.go
+index 23b67c8..0aced45 100644
+--- a/supervisor/committee/committee_relay.go
++++ b/supervisor/committee/committee_relay.go
+@@ -77,3 +77,3 @@ func (rthm *RelayCommitteeModule) txSending(txlist []*core.Transaction) {
+ 			sendToShard = make(map[uint64][]*core.Transaction)
+-			time.Sleep(time.Second)
++			time.Sleep(params.Scaled(time.Second))
+ 		}
+diff --git a/supervisor/supervisor.go b/supervisor/supervisor.go
+index 378dce5..01471f6 100644
+--- a/supervisor/supervisor.go
++++ b/supervisor/supervisor.go
+@@ -125,3 +125,3 @@ func (d *Supervisor) SupervisorTxHandling() {
+ 	for !d.Ss.GapEnough() { // wait all txs to be handled
+-		time.Sleep(time.Second)
++		time.Sleep(params.Scaled(time.Second))
+ 	}
+@@ -136,3 +136,3 @@ func (d *Supervisor) SupervisorTxHandling() {
+ 	// make sure all stop messages are sent.
+-	time.Sleep(time.Duration(params.Delay+params.JitterRange+3) * time.Millisecond)
++	time.Sleep(params.Scaled(time.Duration(params.Delay+params.JitterRange+3) * time.Millisecond))
+ 

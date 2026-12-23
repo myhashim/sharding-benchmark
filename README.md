@@ -2,7 +2,7 @@
 
 This benchmark compares account placement and cross-shard mechanisms for sharded blockchains under identical conditions.
 It uses [BlockEmulator](https://github.com/HuangLab-SYSU/block-emulator) (commit ef9d180, MIT licence, by HuangLab, Sun Yat-sen University).
-`setup.sh` downloads that version, applies the changes in `emulator.patch`, builds it and runs the unit tests.
+`setup.sh` downloads that version, applies the changes in `emulator.patch` and `slowdown.patch`, builds it and runs the unit tests.
 
 ## Changes to BlockEmulator
 
@@ -17,15 +17,22 @@ It uses [BlockEmulator](https://github.com/HuangLab-SYSU/block-emulator) (commit
 | Latency starts when the client sends | It started when the file was read, up to one batch earlier |
 | Latency summary with P50, P95 and P99 | Only averages were reported |
 | Message and byte counts per type and validator | Message overhead was not reported |
+| `Slowdown` setting | One machine runs all validators, so its processor could limit the result |
 
 Runs with the same seed use the same workload, placement decisions and jitter draws. They are not identical to the millisecond,
 because the validators are real processes that the operating system schedules.
+
+## Slowed clock
+
+With `--slow 4` every wait lasts four times longer (block interval, network delay, jitter, sending, timeouts, epochs) and the
+bandwidth is four times lower. The processor then has four times longer for the same work. `run.py` divides the measured times by
+the factor, so throughput and latency are in emulated seconds. The CSV files written by the emulator itself are in real time.
 
 ## One run
 
     bash setup.sh
     cd emulator
-    python3 bench/run.py --binary ./emulator.bin --method Relay --shards 8 --nodes 8 --out results/example
+    python3 bench/run.py --binary ./emulator.bin --method Relay --shards 8 --nodes 8 --slow 4 --out results/example
 
 Linux, Go 1.22 and Python 3 are needed. The result is written to `summary.json` in the output folder.
 The workflow *Capacity check* tests whether a standard GitHub machine can run 64 validators without becoming the bottleneck.
