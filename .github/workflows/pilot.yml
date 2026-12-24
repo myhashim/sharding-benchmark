@@ -1,0 +1,78 @@
+name: Pilot
+# Rebuilds the workload windows and runs the four designs on one window of each era.
+# All designs of one window run on the same machine, one after another.
+on:
+  workflow_dispatch:
+    inputs:
+      window: { description: Window of each era (1 to 4), default: "1" }
+      shards: { description: Shards, default: "8" }
+      nodes: { description: Validators in a shard, default: "8" }
+      rate: { description: Transactions sent per second, default: "2000" }
+      slow: { description: Slowdown of the emulated clock, default: "4" }
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: "1.22.5", cache: false }
+      - run: bash setup.sh
+      - run: tar czf emulator.tgz emulator/{emulator.bin,bench,broker,paramsConfig.json}
+      - uses: actions/upload-artifact@v4
+        with: { name: emulator, path: emulator.tgz }
+  windows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: { era: ["2016", "2020", "2024"] }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install numpy==2.2.6 pandas==2.2.3 pyarrow==19.0.1 pymetis==2025.2.2
+      - run: python3 bench/windows.py --era ${{ matrix.era }} --out windows | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with: { name: "windows-${{ matrix.era }}", path: windows }
+  run:
+    needs: [build, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        era: ["2016", "2020", "2024"]
+        repeat: [1, 2]
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: emulator }
+      - uses: actions/download-artifact@v4
+        with: { name: "windows-${{ matrix.era }}", path: windows }
+      - run: tar xzf emulator.tgz
+      - name: Run
+        env:
+          W: ${{ matrix.era }}_${{ inputs.window }}
+          S: ${{ inputs.shards }}
+          N: ${{ inputs.nodes }}
+          RATE: ${{ inputs.rate }}
+          SLOW: ${{ inputs.slow }}
+        run: |
+          mkdir out
+          for M in Relay CLPA Broker CLPA_Broker; do
+            python3 emulator/bench/run.py --binary emulator/emulator.bin --method $M --window "windows/$W" --shards "$S" --nodes "$N" \
+              --rate "$RATE" --slow "$SLOW" --set Delay=100 --set JitterRange=50 --set LinkBandwidth=2500000 --out "out/$M" \
+              | tail -1 | tee -a "$GITHUB_STEP_SUMMARY"
+            echo >> "$GITHUB_STEP_SUMMARY"
+            gzip "out/$M/log.txt"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pilot-${{ matrix.era }}-${{ matrix.repeat }}
+          path: |
+            out/*/summary.json
+            out/*/log.txt.gz
+            out/*/expTest/result/supervisor_measureOutput/Tx_Details.csv
