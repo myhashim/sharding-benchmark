@@ -2,7 +2,7 @@
 
 This benchmark compares account placement and cross-shard mechanisms for sharded blockchains under identical conditions.
 It uses [BlockEmulator](https://github.com/HuangLab-SYSU/block-emulator) (commit ef9d180, MIT licence, by HuangLab, Sun Yat-sen University).
-`setup.sh` downloads that version, applies the changes in `emulator.patch` and `slowdown.patch`, builds it and runs the unit tests.
+`setup.sh` downloads that version, applies the changes in `emulator.patch`, `slowdown.patch` and `placement-network.patch`, builds it and runs the unit tests.
 
 ## Changes to BlockEmulator
 
@@ -18,6 +18,9 @@ It uses [BlockEmulator](https://github.com/HuangLab-SYSU/block-emulator) (commit
 | Latency summary with P50, P95 and P99 | Only averages were reported |
 | Message and byte counts per type and validator | Message overhead was not reported |
 | `Slowdown` setting | One machine runs all validators, so its processor could limit the result |
+| `PlacementFile` setting | Accounts were always placed by address at the start. Static and migration designs now start from the same METIS placement |
+| `LinkBandwidth` setting, one queue per link | Only a node limit existed, and one slow message blocked all links of the node |
+| Messages to the node itself and to or from the supervisor use no bandwidth | Measurement reports competed with consensus messages |
 
 Runs with the same seed use the same workload, placement decisions and jitter draws. They are not identical to the millisecond,
 because the validators are real processes that the operating system schedules.
@@ -27,6 +30,18 @@ because the validators are real processes that the operating system schedules.
 With `--slow 4` every wait lasts four times longer (block interval, network delay, jitter, sending, timeouts, epochs) and the
 bandwidth is four times lower. The processor then has four times longer for the same work. `run.py` divides the measured times by
 the factor, so throughput and latency are in emulated seconds. The CSV files written by the emulator itself are in real time.
+
+## Workload
+
+`bench/windows.py` rebuilds 12 windows of plain Ethereum transfers (2016, 2020 and 2024, four windows each) from the public
+[AWS archive](https://registry.opendata.aws/aws-public-blockchain/) and checks them against `bench/windows.sha256`. Each window has
+150,000 earlier transfers, used only for the METIS placement and the choice of 10 broker accounts (the busiest ones), and 200,000
+transfers to replay. Transfers from an account to itself are left out of the replay.
+
+## Throughput
+
+Throughput is the slope of the number of confirmed transactions over time between 10% and 90% of them. The time to the last
+confirmation is reported separately as `completion_s`, because it moves in steps of one block interval.
 
 ## One run
 
