@@ -2,35 +2,45 @@
 
 Example: python3 bench/run.py --binary ./emulator --method Relay --shards 8 --nodes 8 --out results/a
 """
-import argparse, csv, glob, json, os, platform, subprocess, sys, time
+import argparse, csv, glob, json, os, platform, shutil, subprocess, sys, time
 
 METHODS = {"CLPA_Broker": 0, "CLPA": 1, "Broker": 2, "Relay": 3}
 a = argparse.ArgumentParser()
 a.add_argument("--binary", required=True); a.add_argument("--method", choices=METHODS, required=True)
 a.add_argument("--shards", type=int, required=True); a.add_argument("--nodes", type=int, required=True)
-a.add_argument("--data", default="selectedTxs_300K.csv"); a.add_argument("--txs", type=int, default=80000)
+a.add_argument("--window", help="folder made by windows.py, with replay.csv and the METIS placements")
+a.add_argument("--placement", choices=["metis", "hash"], help="placement at the start, METIS if a window is given")
+a.add_argument("--data", default="selectedTxs_300K.csv"); a.add_argument("--txs", type=int, help="default is the whole window or 80000")
 a.add_argument("--rate", type=int, default=2000); a.add_argument("--seed", type=int, default=1)
+a.add_argument("--port", type=int, default=19000, help="first port. Runs at the same time need ports 5000 apart")
 a.add_argument("--slow", type=int, default=1, help="stretch the emulated clock by this factor")
 a.add_argument("--set", action="append", default=[], help="extra emulator setting, for example Delay=50")
 a.add_argument("--limit", type=int, default=1500, help="stop after this many emulated seconds"); a.add_argument("--out", required=True)
 a = a.parse_args()
+if a.window: a.data = f"{a.window}/replay.csv"
+a.placement = a.placement or ("metis" if a.window else "hash")
+if a.placement == "metis" and not a.window: sys.exit("METIS placement needs --window")
+a.txs = a.txs or (sum(1 for _ in open(a.data)) if a.window else 80000)
 here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 binary, data, out = map(os.path.abspath, (a.binary, a.data, a.out))
 if os.path.exists(out): sys.exit(f"{out} already exists")
 os.makedirs(out)
 
 cfg = json.load(open(f"{here}/paramsConfig.json"))
-cfg.update(ConsensusMethod=METHODS[a.method], TotalDataSize=a.txs, InjectSpeed=a.rate, DatasetFile=data, Seed=a.seed, Slowdown=a.slow)
+cfg.update(ConsensusMethod=METHODS[a.method], TotalDataSize=a.txs, InjectSpeed=a.rate, DatasetFile=data, Seed=a.seed, Slowdown=a.slow, LinkBandwidth=-1,
+           PlacementFile=os.path.abspath(f"{a.window}/placement_{a.shards}.csv") if a.placement == "metis" and a.shards > 1 else "")
 for kv in a.set:
     k, v = kv.split("=")
     if k not in cfg: sys.exit(f"unknown setting {k}")
     cfg[k] = int(v)
 json.dump(cfg, open(f"{out}/paramsConfig.json", "w"), indent=1)
-ip = {str(s): {str(n): f"127.0.0.1:{20000 + s*200 + n}" for n in range(a.nodes)} for s in range(a.shards)}
-ip["2147483647"] = {"0": "127.0.0.1:19000"}
+ip = {str(s): {str(n): f"127.0.0.1:{a.port + 1000 + s*200 + n}" for n in range(a.nodes)} for s in range(a.shards)}
+ip["2147483647"] = {"0": f"127.0.0.1:{a.port}"}
 json.dump(ip, open(f"{out}/ipTable.json", "w"))
 
-os.symlink(f"{here}/broker", f"{out}/broker")   # the emulator reads its broker list from here
+# the emulator reads its broker list from here
+if a.window: os.makedirs(f"{out}/broker"); shutil.copy(f"{a.window}/brokers.txt", f"{out}/broker/broker")
+else: os.symlink(f"{here}/broker", f"{out}/broker")
 
 def cpu_times():
     v = list(map(int, open("/proc/stat").readline().split()[1:9]))
@@ -58,7 +68,8 @@ for p in nodes + [sup]:
     if p.poll() is None: p.kill()
     p.wait()
 
-r = dict(method=a.method, shards=a.shards, nodes=a.nodes, txs=a.txs, rate=a.rate, seed=a.seed, slow=a.slow, settings=" ".join(a.set),
+r = dict(method=a.method, placement=a.placement, window=os.path.basename(a.window.rstrip("/")) if a.window else "sample",
+         shards=a.shards, nodes=a.nodes, txs=a.txs, rate=a.rate, seed=a.seed, slow=a.slow, settings=" ".join(a.set),
          finished=finished, crashed=crashed, seconds=round(time.time() - t0), cores=os.cpu_count(),
          cpu=next((l.split(":")[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), platform.machine()),
          cpu_mean=round(sum(busy)/len(busy), 3), cpu_over_90=round(sum(b > .9 for b in busy)/len(busy), 3),
@@ -72,9 +83,20 @@ tx = [(int(x["Tx propose timestamp"]) / a.slow, int(x["Tx finally commit timesta
       if x["Tx propose timestamp"] and x["Tx finally commit timestamp"]]
 if tx:
     lat = sorted(c - p for p, c in tx); q = lambda p: lat[max(0, -(-len(lat) * p // 100) - 1)]
-    span = (max(c for _, c in tx) - min(p for p, _ in tx)) / 1000
-    r.update(confirmed=len(tx), tps=round(len(tx)/span, 1), latency_mean_s=round(sum(lat)/len(lat)/1000, 2),
+    start, commits = min(p for p, _ in tx), sorted(c for _, c in tx)
+    done = (commits[-1] - start) / 1000
+    # Throughput is the slope of the number of confirmed transactions over time, fitted between 10% and 90%.
+    # Dividing by the time of the last confirmation instead jumps by a whole block interval when a few
+    # transactions miss a block. That time is reported separately.
+    n = len(commits); mid = [((commits[i] - start) / 1000, i + 1) for i in range(n // 10, 9 * n // 10)]
+    mt, mi = (sum(x[j] for x in mid) / len(mid) for j in (0, 1))
+    slope = sum((t - mt) * (i - mi) for t, i in mid) / sum((t - mt) ** 2 for t, _ in mid)
+    r.update(confirmed=len(tx), tps=round(slope, 1), completion_s=round(done, 2), tps_to_completion=round(n/done, 1), latency_mean_s=round(sum(lat)/len(lat)/1000, 2),
              latency_p50_s=round(q(50)/1000, 3), latency_p95_s=round(q(95)/1000, 3), latency_p99_s=round(q(99)/1000, 3))
+cross = table("CrossTransaction_ratio")   # one row for each migration epoch
+if cross:
+    r["cross_shard"] = round(sum(float(x["CTX # in this epoch"]) for x in cross) / sum(float(x["Total tx # in this epoch"]) for x in cross), 4)
+    r["epochs"] = len(cross)
 for f in glob.glob(f"{out}/expTest/result/traffic/*.json"):
     s = json.load(open(f))
     if s["Shard"] == 2147483647 or s["Shard"] >= a.shards: continue
