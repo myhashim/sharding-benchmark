@@ -7,7 +7,7 @@ on:
       window: { description: Window of each era (1 to 4), default: "1" }
       shards: { description: Shards, default: "8" }
       nodes: { description: Validators in a shard, default: "8" }
-      rate: { description: Transactions sent per second, default: "2000" }
+      rates: { description: Transactions sent per second, default: "[2000, 4000]" }
       slow: { description: Slowdown of the emulated clock, default: "4" }
 permissions:
   contents: read
@@ -45,6 +45,7 @@ jobs:
       fail-fast: false
       matrix:
         era: ["2016", "2020", "2024"]
+        rate: ${{ fromJSON(inputs.rates) }}
         repeat: [1, 2]
     steps:
       - uses: actions/download-artifact@v4
@@ -57,7 +58,7 @@ jobs:
           W: ${{ matrix.era }}_${{ inputs.window }}
           S: ${{ inputs.shards }}
           N: ${{ inputs.nodes }}
-          RATE: ${{ inputs.rate }}
+          RATE: ${{ matrix.rate }}
           SLOW: ${{ inputs.slow }}
         run: |
           mkdir out
@@ -71,7 +72,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: pilot-${{ matrix.era }}-${{ matrix.repeat }}
+          name: pilot-${{ matrix.era }}-${{ matrix.rate }}-${{ matrix.repeat }}
           path: |
             out/*/summary.json
             out/*/log.txt.gz
