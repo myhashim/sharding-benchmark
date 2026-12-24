@@ -1,0 +1,77 @@
+name: Migration check
+# Tests how the result of migration depends on the interval between migrations and on the first placement.
+on:
+  workflow_dispatch:
+    inputs:
+      window: { description: Window of each era (1 to 4), default: "1" }
+      rate: { description: Transactions sent per second, default: "4000" }
+      slow: { description: Slowdown of the emulated clock, default: "4" }
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: "1.22.5", cache: false }
+      - run: bash setup.sh
+      - run: tar czf emulator.tgz emulator/{emulator.bin,bench,broker,paramsConfig.json}
+      - uses: actions/upload-artifact@v4
+        with: { name: emulator, path: emulator.tgz }
+  windows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: { era: ["2016", "2024"] }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install numpy==2.2.6 pandas==2.2.3 pyarrow==19.0.1 pymetis==2025.2.2
+      - run: python3 bench/windows.py --era ${{ matrix.era }} --out windows
+      - uses: actions/upload-artifact@v4
+        with: { name: "windows-${{ matrix.era }}", path: windows }
+  run:
+    needs: [build, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        era: ["2016", "2024"]
+        placement: [metis, hash]
+        repeat: [1, 2]
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: emulator }
+      - uses: actions/download-artifact@v4
+        with: { name: "windows-${{ matrix.era }}", path: windows }
+      - run: tar xzf emulator.tgz
+      - name: Run
+        env:
+          W: ${{ matrix.era }}_${{ inputs.window }}
+          PLACEMENT: ${{ matrix.placement }}
+          RATE: ${{ inputs.rate }}
+          SLOW: ${{ inputs.slow }}
+        run: |
+          mkdir out
+          # method and seconds between migrations. Relay and Broker do not migrate.
+          for X in "Relay 50" "CLPA 25" "CLPA 50" "CLPA 100" "Broker 50" "CLPA_Broker 25" "CLPA_Broker 50" "CLPA_Broker 100"; do
+            read -r M GAP <<< "$X"
+            python3 emulator/bench/run.py --binary emulator/emulator.bin --method $M --placement "$PLACEMENT" --window "windows/$W" \
+              --shards 8 --nodes 8 --rate "$RATE" --slow "$SLOW" --set Delay=100 --set JitterRange=50 --set LinkBandwidth=2500000 \
+              --set ReconfigTimeGap=$GAP --out "out/$M-$GAP" | tail -1 | tee -a "$GITHUB_STEP_SUMMARY"
+            echo >> "$GITHUB_STEP_SUMMARY"
+            gzip "out/$M-$GAP/log.txt"
+            rm -r "out/$M-$GAP/expTest/database"   # frees the disk for the next run
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: migration-${{ matrix.era }}-${{ matrix.placement }}-${{ matrix.repeat }}
+          path: |
+            out/*/summary.json
+            out/*/log.txt.gz
+            out/*/expTest/result/supervisor_measureOutput/Tx_Details.csv
