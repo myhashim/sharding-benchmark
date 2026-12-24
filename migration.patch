@@ -1,0 +1,551 @@
+diff --git a/consensus_shard/pbft_all/messageHandle.go b/consensus_shard/pbft_all/messageHandle.go
+index a97edb1..1b5ee46 100644
+--- a/consensus_shard/pbft_all/messageHandle.go
++++ b/consensus_shard/pbft_all/messageHandle.go
+@@ -48,3 +48,3 @@ func (p *PbftConsensusNode) Propose() {
+ 				// if this node is not leader, do not propose.
+-				if uint64(p.view.Load()) != p.NodeID {
++				if uint64(p.view.Load()) != p.NodeID || p.stopSignal.Load() {
+ 					return
+@@ -86,2 +86,9 @@ func (p *PbftConsensusNode) Propose() {
+ 
++// mustWait tells whether a message has to wait for its turn. Messages of a later round are kept until that
++// round begins. Without this, a node that is still busy with a long round, for example a migration,
++// would drop the votes of the next round and could not take part again.
++func (p *PbftConsensusNode) mustWait(stage int32, seqID uint64) bool {
++	return seqID > p.sequenceID || (seqID == p.sequenceID && p.pbftStage.Load() < stage)
++}
++
+ // Handle pre-prepare messages here.
+@@ -102,3 +109,3 @@ func (p *PbftConsensusNode) handlePrePrepare(content []byte) {
+ 	defer p.pbftLock.Unlock()
+-	for p.pbftStage.Load() < 1 && ppmsg.SeqID >= p.sequenceID && p.view.Load() == curView {
++	for p.mustWait(1, ppmsg.SeqID) && p.view.Load() == curView {
+ 		p.conditionalVarpbftLock.Wait()
+@@ -162,3 +169,3 @@ func (p *PbftConsensusNode) handlePrepare(content []byte) {
+ 	defer p.pbftLock.Unlock()
+-	for p.pbftStage.Load() < 2 && pmsg.SeqID >= p.sequenceID && p.view.Load() == curView {
++	for p.mustWait(2, pmsg.SeqID) && p.view.Load() == curView {
+ 		p.conditionalVarpbftLock.Wait()
+@@ -223,3 +230,3 @@ func (p *PbftConsensusNode) handleCommit(content []byte) {
+ 	defer p.pbftLock.Unlock()
+-	for p.pbftStage.Load() < 3 && cmsg.SeqID >= p.sequenceID && p.view.Load() == curView {
++	for p.mustWait(3, cmsg.SeqID) && p.view.Load() == curView {
+ 		p.conditionalVarpbftLock.Wait()
+@@ -228,3 +235,3 @@ func (p *PbftConsensusNode) handleCommit(content []byte) {
+ 
+-	if cmsg.SeqID < p.sequenceID || p.view.Load() != curView {
++	if cmsg.SeqID < p.sequenceID || p.view.Load() != curView || p.stopSignal.Load() {
+ 		return
+@@ -381,2 +388,3 @@ func (p *PbftConsensusNode) handleSendOldSeq(content []byte) {
+ 	p.askForLock.Unlock()
++	p.conditionalVarpbftLock.Broadcast()
+ }
+diff --git a/consensus_shard/pbft_all/must_wait_test.go b/consensus_shard/pbft_all/must_wait_test.go
+new file mode 100644
+index 0000000..ef0a62d
+--- /dev/null
++++ b/consensus_shard/pbft_all/must_wait_test.go
+@@ -0,0 +1,22 @@
++package pbft_all
++
++import "testing"
++
++func TestMustWait(t *testing.T) {
++	p := &PbftConsensusNode{sequenceID: 12}
++	for _, c := range []struct {
++		now, needed int32
++		seq         uint64
++		want        bool
++	}{
++		{3, 2, 13, true},  // a vote for the next round is kept, even in the last stage of this round
++		{1, 2, 12, true},  // a vote of this round waits for the proposal
++		{2, 2, 12, false}, // it is its turn
++		{1, 2, 11, false}, // an old vote is not kept
++	} {
++		p.pbftStage.Store(c.now)
++		if got := p.mustWait(c.needed, c.seq); got != c.want {
++			t.Errorf("%+v: got %v", c, got)
++		}
++	}
++}
+diff --git a/consensus_shard/pbft_all/pbft.go b/consensus_shard/pbft_all/pbft.go
+index 6a44e85..788485c 100644
+--- a/consensus_shard/pbft_all/pbft.go
++++ b/consensus_shard/pbft_all/pbft.go
+@@ -264,2 +264,4 @@ func (p *PbftConsensusNode) WaitToStop() {
+ func (p *PbftConsensusNode) closePbft() {
++	p.pbftLock.Lock() // wait until a block that is being committed is stored
++	defer p.pbftLock.Unlock()
+ 	p.CurChain.CloseBlockChain()
+diff --git a/supervisor/committee/committee_broker.go b/supervisor/committee/committee_broker.go
+index 3085361..b087d95 100644
+--- a/supervisor/committee/committee_broker.go
++++ b/supervisor/committee/committee_broker.go
+@@ -28,2 +28,3 @@ type BrokerCommitteeMod struct {
+ 	batchDataNum int
++	pace         pacer
+ 
+@@ -72,30 +73,22 @@ func (bcm *BrokerCommitteeMod) fetchModifiedMap(key string) uint64 {
+ func (bcm *BrokerCommitteeMod) txSending(txlist []*core.Transaction) {
+-	// the txs will be sent
+-	sendToShard := make(map[uint64][]*core.Transaction)
+-
+-	for idx := 0; idx <= len(txlist); idx++ {
+-		if idx > 0 && (idx%params.InjectSpeed == 0 || idx == len(txlist)) {
+-			// send to shard
+-			for sid := uint64(0); sid < uint64(params.ShardNum); sid++ {
+-				it := message.InjectTxs{
+-					Txs:       sendToShard[sid],
+-					ToShardID: sid,
+-				}
+-				itByte, err := json.Marshal(it)
+-				if err != nil {
+-					log.Panic(err)
+-				}
+-				send_msg := message.MergeMessage(message.CInject, itByte)
+-				go networks.TcpDial(send_msg, bcm.IpNodeTable[sid][0])
+-			}
+-			sendToShard = make(map[uint64][]*core.Transaction)
+-			time.Sleep(params.Scaled(time.Second))
++	for len(txlist) > 0 {
++		n := params.InjectSpeed // the transactions of one second
++		if n > len(txlist) {
++			n = len(txlist)
+ 		}
+-		if idx == len(txlist) {
+-			break
++		due := bcm.pace.next(n)
++		sendToShard := make(map[uint64][]*core.Transaction)
++		for _, tx := range txlist[:n] {
++			tx.Time = due // latency starts when the client wants to send
++			sid := bcm.shardOf(tx)
++			sendToShard[sid] = append(sendToShard[sid], tx)
++		}
++		txlist = txlist[n:]
++		for sid := uint64(0); sid < uint64(params.ShardNum); sid++ {
++			itByte, err := json.Marshal(message.InjectTxs{Txs: sendToShard[sid], ToShardID: sid})
++			if err != nil {
++				log.Panic(err)
++			}
++			networks.TcpDial(message.MergeMessage(message.CInject, itByte), bcm.IpNodeTable[sid][0])
+ 		}
+-		tx := txlist[idx]
+-		tx.Time = time.Now() // latency starts when the client sends, not when the file is read
+-		sendersid := bcm.shardOf(tx)
+-		sendToShard[sendersid] = append(sendToShard[sendersid], tx)
+ 	}
+diff --git a/supervisor/committee/committee_clpa.go b/supervisor/committee/committee_clpa.go
+index f61d523..1d7135b 100644
+--- a/supervisor/committee/committee_clpa.go
++++ b/supervisor/committee/committee_clpa.go
+@@ -27,2 +27,3 @@ type CLPACommitteeModule struct {
+ 	batchDataNum int
++	pace         pacer
+ 
+@@ -35,2 +36,4 @@ type CLPACommitteeModule struct {
+ 	clpaFreq            int
++	migrations          int32
++	migrating           bool
+ 
+@@ -74,30 +77,22 @@ func (ccm *CLPACommitteeModule) fetchModifiedMap(key string) uint64 {
+ func (ccm *CLPACommitteeModule) txSending(txlist []*core.Transaction) {
+-	// the txs will be sent
+-	sendToShard := make(map[uint64][]*core.Transaction)
+-
+-	for idx := 0; idx <= len(txlist); idx++ {
+-		if idx > 0 && (idx%params.InjectSpeed == 0 || idx == len(txlist)) {
+-			// send to shard
+-			for sid := uint64(0); sid < uint64(params.ShardNum); sid++ {
+-				it := message.InjectTxs{
+-					Txs:       sendToShard[sid],
+-					ToShardID: sid,
+-				}
+-				itByte, err := json.Marshal(it)
+-				if err != nil {
+-					log.Panic(err)
+-				}
+-				send_msg := message.MergeMessage(message.CInject, itByte)
+-				go networks.TcpDial(send_msg, ccm.IpNodeTable[sid][0])
+-			}
+-			sendToShard = make(map[uint64][]*core.Transaction)
+-			time.Sleep(params.Scaled(time.Second))
++	for len(txlist) > 0 {
++		n := params.InjectSpeed // the transactions of one second
++		if n > len(txlist) {
++			n = len(txlist)
+ 		}
+-		if idx == len(txlist) {
+-			break
++		due := ccm.pace.next(n)
++		sendToShard := make(map[uint64][]*core.Transaction)
++		for _, tx := range txlist[:n] {
++			tx.Time = due // latency starts when the client wants to send
++			sid := ccm.fetchModifiedMap(tx.Sender)
++			sendToShard[sid] = append(sendToShard[sid], tx)
++		}
++		txlist = txlist[n:]
++		for sid := uint64(0); sid < uint64(params.ShardNum); sid++ {
++			itByte, err := json.Marshal(message.InjectTxs{Txs: sendToShard[sid], ToShardID: sid})
++			if err != nil {
++				log.Panic(err)
++			}
++			networks.TcpDial(message.MergeMessage(message.CInject, itByte), ccm.IpNodeTable[sid][0])
+ 		}
+-		tx := txlist[idx]
+-		tx.Time = time.Now() // latency starts when the client sends, not when the file is read
+-		sendersid := ccm.fetchModifiedMap(tx.Sender)
+-		sendToShard[sendersid] = append(sendToShard[sendersid], tx)
+ 	}
+@@ -113,3 +108,2 @@ func (ccm *CLPACommitteeModule) MsgSendingControl() {
+ 	txlist := make([]*core.Transaction, 0) // save the txs in this epoch (round)
+-	clpaCnt := 0
+ 	for {
+@@ -142,20 +136,3 @@ func (ccm *CLPACommitteeModule) MsgSendingControl() {
+ 
+-		if params.ShardNum > 1 && !ccm.clpaLastRunningTime.IsZero() && time.Since(ccm.clpaLastRunningTime) >= time.Duration(ccm.clpaFreq)*time.Second {
+-			ccm.clpaLock.Lock()
+-			clpaCnt++
+-			mmap, _ := ccm.clpaGraph.CLPA_Partition()
+-
+-			ccm.clpaMapSend(mmap)
+-			for key, val := range mmap {
+-				ccm.modifiedMap[key] = val
+-			}
+-			ccm.clpaReset()
+-			ccm.clpaLock.Unlock()
+-
+-			for atomic.LoadInt32(&ccm.curEpoch) != int32(clpaCnt) {
+-				time.Sleep(params.Scaled(time.Second))
+-			}
+-			ccm.clpaLastRunningTime = time.Now()
+-			ccm.sl.Slog.Println("Next CLPA epoch begins. ")
+-		}
++		ccm.migrationStep()
+ 
+@@ -167,22 +144,38 @@ func (ccm *CLPACommitteeModule) MsgSendingControl() {
+ 	// all transactions are sent. keep sending partition message...
+-	for !ccm.Ss.GapEnough() { // wait all txs to be handled
++	for ccm.migrating || !ccm.Ss.GapEnough() { // wait all txs to be handled
+ 		time.Sleep(params.Scaled(time.Second))
+-		if params.ShardNum > 1 && time.Since(ccm.clpaLastRunningTime) >= time.Duration(ccm.clpaFreq)*time.Second {
+-			ccm.clpaLock.Lock()
+-			clpaCnt++
+-			mmap, _ := ccm.clpaGraph.CLPA_Partition()
+-			ccm.clpaMapSend(mmap)
+-			for key, val := range mmap {
+-				ccm.modifiedMap[key] = val
+-			}
+-			ccm.clpaReset()
+-			ccm.clpaLock.Unlock()
++		ccm.migrationStep()
++	}
++}
+ 
+-			for atomic.LoadInt32(&ccm.curEpoch) != int32(clpaCnt) {
+-				time.Sleep(params.Scaled(time.Second))
+-			}
+-			ccm.sl.Slog.Println("Next CLPA epoch begins. ")
++// migrationStep starts a migration when it is time, and notes when the last one has finished.
++// The clients keep their schedule in the meantime.
++func (ccm *CLPACommitteeModule) migrationStep() {
++	if params.ShardNum <= 1 || ccm.clpaLastRunningTime.IsZero() {
++		return
++	}
++	if ccm.migrating {
++		if atomic.LoadInt32(&ccm.curEpoch) == ccm.migrations {
++			ccm.migrating = false
++			ccm.sl.Slog.Printf("Migration %d finished after %v\n", ccm.migrations, time.Since(ccm.clpaLastRunningTime))
+ 			ccm.clpaLastRunningTime = time.Now()
+ 		}
++		return
++	}
++	if time.Since(ccm.clpaLastRunningTime) < time.Duration(ccm.clpaFreq)*time.Second {
++		return
++	}
++	ccm.clpaLock.Lock()
++	defer ccm.clpaLock.Unlock()
++	ccm.clpaLastRunningTime = time.Now()
++	ccm.migrations++
++	ccm.migrating = true
++	mmap, _ := ccm.clpaGraph.CLPA_Partition()
++	ccm.sl.Slog.Printf("Migration %d moves %d accounts\n", ccm.migrations, len(mmap))
++	ccm.clpaMapSend(mmap)
++	for key, val := range mmap {
++		ccm.modifiedMap[key] = val
+ 	}
++	ccm.clpaReset()
++	time.Sleep(migrationMargin()) // the lock also holds back the second halves of broker transactions
+ }
+diff --git a/supervisor/committee/committee_clpa_broker.go b/supervisor/committee/committee_clpa_broker.go
+index 4766d95..0be0001 100644
+--- a/supervisor/committee/committee_clpa_broker.go
++++ b/supervisor/committee/committee_clpa_broker.go
+@@ -30,2 +30,3 @@ type CLPACommitteeMod_Broker struct {
+ 	batchDataNum int
++	pace         pacer
+ 
+@@ -38,2 +39,4 @@ type CLPACommitteeMod_Broker struct {
+ 	clpaFreq            int
++	migrations          int32
++	migrating           bool
+ 
+@@ -105,30 +108,22 @@ func (ccm *CLPACommitteeMod_Broker) fetchModifiedMap(key string) uint64 {
+ func (ccm *CLPACommitteeMod_Broker) txSending(txlist []*core.Transaction) {
+-	// the txs will be sent
+-	sendToShard := make(map[uint64][]*core.Transaction)
+-
+-	for idx := 0; idx <= len(txlist); idx++ {
+-		if idx > 0 && (idx%params.InjectSpeed == 0 || idx == len(txlist)) {
+-			// send to shard
+-			for sid := uint64(0); sid < uint64(params.ShardNum); sid++ {
+-				it := message.InjectTxs{
+-					Txs:       sendToShard[sid],
+-					ToShardID: sid,
+-				}
+-				itByte, err := json.Marshal(it)
+-				if err != nil {
+-					log.Panic(err)
+-				}
+-				send_msg := message.MergeMessage(message.CInject, itByte)
+-				go networks.TcpDial(send_msg, ccm.IpNodeTable[sid][0])
+-			}
+-			sendToShard = make(map[uint64][]*core.Transaction)
+-			time.Sleep(params.Scaled(time.Second))
++	for len(txlist) > 0 {
++		n := params.InjectSpeed // the transactions of one second
++		if n > len(txlist) {
++			n = len(txlist)
+ 		}
+-		if idx == len(txlist) {
+-			break
++		due := ccm.pace.next(n)
++		sendToShard := make(map[uint64][]*core.Transaction)
++		for _, tx := range txlist[:n] {
++			tx.Time = due // latency starts when the client wants to send
++			sid := ccm.shardOf(tx)
++			sendToShard[sid] = append(sendToShard[sid], tx)
++		}
++		txlist = txlist[n:]
++		for sid := uint64(0); sid < uint64(params.ShardNum); sid++ {
++			itByte, err := json.Marshal(message.InjectTxs{Txs: sendToShard[sid], ToShardID: sid})
++			if err != nil {
++				log.Panic(err)
++			}
++			networks.TcpDial(message.MergeMessage(message.CInject, itByte), ccm.IpNodeTable[sid][0])
+ 		}
+-		tx := txlist[idx]
+-		tx.Time = time.Now() // latency starts when the client sends, not when the file is read
+-		sendersid := ccm.shardOf(tx)
+-		sendToShard[sendersid] = append(sendToShard[sendersid], tx)
+ 	}
+@@ -174,3 +169,2 @@ func (ccm *CLPACommitteeMod_Broker) MsgSendingControl() {
+ 	txlist := make([]*core.Transaction, 0) // save the txs in this epoch (round)
+-	clpaCnt := 0
+ 
+@@ -207,20 +201,3 @@ func (ccm *CLPACommitteeMod_Broker) MsgSendingControl() {
+ 
+-		if params.ShardNum > 1 && !ccm.clpaLastRunningTime.IsZero() && time.Since(ccm.clpaLastRunningTime) >= time.Duration(ccm.clpaFreq)*time.Second {
+-			ccm.clpaLock.Lock()
+-			clpaCnt++
+-			mmap, _ := ccm.clpaGraph.CLPA_Partition()
+-
+-			ccm.clpaMapSend(mmap)
+-			for key, val := range mmap {
+-				ccm.modifiedMap[key] = val
+-			}
+-			ccm.clpaReset()
+-			ccm.clpaLock.Unlock()
+-
+-			for atomic.LoadInt32(&ccm.curEpoch) != int32(clpaCnt) {
+-				time.Sleep(params.Scaled(time.Second))
+-			}
+-			ccm.clpaLastRunningTime = time.Now()
+-			ccm.sl.Slog.Println("Next CLPA epoch begins. ")
+-		}
++		ccm.migrationStep()
+ 
+@@ -232,23 +209,38 @@ func (ccm *CLPACommitteeMod_Broker) MsgSendingControl() {
+ 	// all transactions are sent. keep sending partition message...
+-	for !ccm.Ss.GapEnough() { // wait all txs to be handled
++	for ccm.migrating || !ccm.Ss.GapEnough() { // wait all txs to be handled
+ 		time.Sleep(params.Scaled(time.Second))
+-		if params.ShardNum > 1 && time.Since(ccm.clpaLastRunningTime) >= time.Duration(ccm.clpaFreq)*time.Second {
+-			ccm.clpaLock.Lock()
+-			clpaCnt++
+-			mmap, _ := ccm.clpaGraph.CLPA_Partition()
+-
+-			ccm.clpaMapSend(mmap)
+-			for key, val := range mmap {
+-				ccm.modifiedMap[key] = val
+-			}
+-			ccm.clpaReset()
+-			ccm.clpaLock.Unlock()
++		ccm.migrationStep()
++	}
++}
+ 
+-			for atomic.LoadInt32(&ccm.curEpoch) != int32(clpaCnt) {
+-				time.Sleep(params.Scaled(time.Second))
+-			}
++// migrationStep starts a migration when it is time, and notes when the last one has finished.
++// The clients keep their schedule in the meantime.
++func (ccm *CLPACommitteeMod_Broker) migrationStep() {
++	if params.ShardNum <= 1 || ccm.clpaLastRunningTime.IsZero() {
++		return
++	}
++	if ccm.migrating {
++		if atomic.LoadInt32(&ccm.curEpoch) == ccm.migrations {
++			ccm.migrating = false
++			ccm.sl.Slog.Printf("Migration %d finished after %v\n", ccm.migrations, time.Since(ccm.clpaLastRunningTime))
+ 			ccm.clpaLastRunningTime = time.Now()
+-			ccm.sl.Slog.Println("Next CLPA epoch begins. ")
+ 		}
++		return
++	}
++	if time.Since(ccm.clpaLastRunningTime) < time.Duration(ccm.clpaFreq)*time.Second {
++		return
++	}
++	ccm.clpaLock.Lock()
++	defer ccm.clpaLock.Unlock()
++	ccm.clpaLastRunningTime = time.Now()
++	ccm.migrations++
++	ccm.migrating = true
++	mmap, _ := ccm.clpaGraph.CLPA_Partition()
++	ccm.sl.Slog.Printf("Migration %d moves %d accounts\n", ccm.migrations, len(mmap))
++	ccm.clpaMapSend(mmap)
++	for key, val := range mmap {
++		ccm.modifiedMap[key] = val
+ 	}
++	ccm.clpaReset()
++	time.Sleep(migrationMargin()) // the lock also holds back the second halves of broker transactions
+ }
+diff --git a/supervisor/committee/committee_relay.go b/supervisor/committee/committee_relay.go
+index 0aced45..a5f0b25 100644
+--- a/supervisor/committee/committee_relay.go
++++ b/supervisor/committee/committee_relay.go
+@@ -24,2 +24,3 @@ type RelayCommitteeModule struct {
+ 	batchDataNum int
++	pace         pacer
+ 	IpNodeTable  map[uint64]map[uint64]string
+@@ -58,30 +59,22 @@ func (rthm *RelayCommitteeModule) HandleOtherMessage([]byte) {}
+ func (rthm *RelayCommitteeModule) txSending(txlist []*core.Transaction) {
+-	// the txs will be sent
+-	sendToShard := make(map[uint64][]*core.Transaction)
+-
+-	for idx := 0; idx <= len(txlist); idx++ {
+-		if idx > 0 && (idx%params.InjectSpeed == 0 || idx == len(txlist)) {
+-			// send to shard
+-			for sid := uint64(0); sid < uint64(params.ShardNum); sid++ {
+-				it := message.InjectTxs{
+-					Txs:       sendToShard[sid],
+-					ToShardID: sid,
+-				}
+-				itByte, err := json.Marshal(it)
+-				if err != nil {
+-					log.Panic(err)
+-				}
+-				send_msg := message.MergeMessage(message.CInject, itByte)
+-				go networks.TcpDial(send_msg, rthm.IpNodeTable[sid][0])
+-			}
+-			sendToShard = make(map[uint64][]*core.Transaction)
+-			time.Sleep(params.Scaled(time.Second))
++	for len(txlist) > 0 {
++		n := params.InjectSpeed // the transactions of one second
++		if n > len(txlist) {
++			n = len(txlist)
+ 		}
+-		if idx == len(txlist) {
+-			break
++		due := rthm.pace.next(n)
++		sendToShard := make(map[uint64][]*core.Transaction)
++		for _, tx := range txlist[:n] {
++			tx.Time = due // latency starts when the client wants to send
++			sid := uint64(utils.Addr2Shard(tx.Sender))
++			sendToShard[sid] = append(sendToShard[sid], tx)
++		}
++		txlist = txlist[n:]
++		for sid := uint64(0); sid < uint64(params.ShardNum); sid++ {
++			itByte, err := json.Marshal(message.InjectTxs{Txs: sendToShard[sid], ToShardID: sid})
++			if err != nil {
++				log.Panic(err)
++			}
++			networks.TcpDial(message.MergeMessage(message.CInject, itByte), rthm.IpNodeTable[sid][0])
+ 		}
+-		tx := txlist[idx]
+-		tx.Time = time.Now() // latency starts when the client sends, not when the file is read
+-		sendersid := uint64(utils.Addr2Shard(tx.Sender))
+-		sendToShard[sendersid] = append(sendToShard[sendersid], tx)
+ 	}
+diff --git a/supervisor/committee/pacing.go b/supervisor/committee/pacing.go
+new file mode 100644
+index 0000000..3c92c9f
+--- /dev/null
++++ b/supervisor/committee/pacing.go
+@@ -0,0 +1,31 @@
++package committee
++
++import (
++	"blockEmulator/params"
++	"time"
++)
++
++// pacer gives the clients a fixed schedule: transaction number i is due at start + i/InjectSpeed.
++// All designs use the same schedule. If the sender is late, for example because accounts are moving,
++// it catches up at once, and latency still counts from the time when the transaction was due.
++type pacer struct {
++	start time.Time
++	sent  int
++}
++
++// next waits until the next n transactions are due and returns that time.
++func (p *pacer) next(n int) time.Time {
++	if p.start.IsZero() {
++		p.start = time.Now()
++	}
++	due := p.start.Add(params.Scaled(time.Duration(p.sent) * time.Second / time.Duration(params.InjectSpeed)))
++	time.Sleep(time.Until(due))
++	p.sent += n
++	return due
++}
++
++// migrationMargin is long enough for a partition message to reach all shards. Transactions that follow
++// the new placement are sent after it, so that no shard receives them too early.
++func migrationMargin() time.Duration {
++	return params.Scaled(time.Second + time.Duration(params.Delay+params.JitterRange)*time.Millisecond)
++}
+diff --git a/supervisor/committee/pacing_test.go b/supervisor/committee/pacing_test.go
+new file mode 100644
+index 0000000..672934a
+--- /dev/null
++++ b/supervisor/committee/pacing_test.go
+@@ -0,0 +1,29 @@
++package committee
++
++import (
++	"blockEmulator/params"
++	"testing"
++	"time"
++)
++
++func TestPacer(t *testing.T) {
++	params.InjectSpeed, params.Slowdown = 1000, 2
++	defer func() { params.Slowdown = 1 }()
++	var p pacer
++	first := p.next(100)
++	p.next(100)
++	time.Sleep(700 * time.Millisecond) // the sender is held up
++	late := time.Now()
++	for i := 2; i <= 4; i++ { // these are overdue, so they leave at once with their due times
++		if d := p.next(100).Sub(first); d != time.Duration(i)*200*time.Millisecond {
++			t.Errorf("batch %d is due after %v", i, d)
++		}
++	}
++	if d := time.Since(late); d > 100*time.Millisecond {
++		t.Errorf("catching up took %v", d)
++	}
++	p.next(100)
++	if d := time.Since(first); d < time.Second || d > 1100*time.Millisecond {
++		t.Errorf("batch 5 left after %v", d)
++	}
++}

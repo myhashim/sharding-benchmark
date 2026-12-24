@@ -2,7 +2,7 @@
 
 This benchmark compares account placement and cross-shard mechanisms for sharded blockchains under identical conditions.
 It uses [BlockEmulator](https://github.com/HuangLab-SYSU/block-emulator) (commit ef9d180, MIT licence, by HuangLab, Sun Yat-sen University).
-`setup.sh` downloads that version, applies the changes in `emulator.patch`, `slowdown.patch` and `placement-network.patch`, builds it and runs the unit tests.
+`setup.sh` downloads that version, applies the changes in `emulator.patch`, `slowdown.patch`, `placement-network.patch` and `migration.patch`, builds it and runs the unit tests.
 
 ## Changes to BlockEmulator
 
@@ -21,6 +21,9 @@ It uses [BlockEmulator](https://github.com/HuangLab-SYSU/block-emulator) (commit
 | `PlacementFile` setting | Accounts were always placed by address at the start. Static and migration designs now start from the same METIS placement |
 | `LinkBandwidth` setting, one queue per link | Only a node limit existed, and one slow message blocked all links of the node |
 | Messages to the node itself and to or from the supervisor use no bandwidth | Measurement reports competed with consensus messages |
+| Clients follow a fixed schedule in all designs, and latency counts from the time a transaction is due | Clients stopped sending during a migration, which hid the waiting time |
+| Votes that arrive early are kept until their round | They were dropped, so a validator that was busy with a migration fell behind for the rest of the run |
+| The database is closed after the last block is stored | Validators could crash while they stopped |
 
 Runs with the same seed use the same workload, placement decisions and jitter draws. They are not identical to the millisecond,
 because the validators are real processes that the operating system schedules.
