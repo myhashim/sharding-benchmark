@@ -27,7 +27,7 @@ if os.path.exists(out): sys.exit(f"{out} already exists")
 os.makedirs(out)
 
 cfg = json.load(open(f"{here}/paramsConfig.json"))
-cfg.update(ConsensusMethod=METHODS[a.method], TotalDataSize=a.txs, InjectSpeed=a.rate, DatasetFile=data, Seed=a.seed, Slowdown=a.slow, LinkBandwidth=-1,
+cfg.update(ConsensusMethod=METHODS[a.method], TotalDataSize=a.txs, InjectSpeed=a.rate, DatasetFile=data, TxBatchSize=a.rate, PbftViewChangeTimeOut=60000, Seed=a.seed, Slowdown=a.slow, LinkBandwidth=-1,
            PlacementFile=os.path.abspath(f"{a.window}/placement_{a.shards}.csv") if a.placement == "metis" and a.shards > 1 else "")
 for kv in a.set:
     k, v = kv.split("=")
@@ -97,6 +97,9 @@ cross = table("CrossTransaction_ratio")   # one row for each migration epoch
 if cross:
     r["cross_shard"] = round(sum(float(x["CTX # in this epoch"]) for x in cross) / sum(float(x["Total tx # in this epoch"]) for x in cross), 4)
     r["epochs"] = len(cross)
+# A run is valid only if every validator took part in every round.
+r["out_of_sequence"] = sum("equence id is not consistent" in l or "inconsistent sequence ID" in l for l in open(f"{out}/log.txt", errors="ignore"))
+r["migrations"] = [int(l.split(" moves ")[1].split()[0]) for l in open(f"{out}/log.txt", errors="ignore") if " moves " in l and "Migration" in l]
 for f in glob.glob(f"{out}/expTest/result/traffic/*.json"):
     s = json.load(open(f))
     if s["Shard"] == 2147483647 or s["Shard"] >= a.shards: continue
