@@ -41,6 +41,23 @@ the factor, so throughput and latency are in emulated seconds. The CSV files wri
 150,000 earlier transfers, used only for the METIS placement and the choice of 10 broker accounts (the busiest ones), and 200,000
 transfers to replay. Transfers from an account to itself are left out of the replay.
 
+`bench/variants.py` makes changed copies of a window with a cross-shard ratio of 0.5 or 0.8, or with a hotspot that moves between shards.
+
+## Experiments
+
+The workflow *Main comparison* runs six designs on each window. They combine three placements (hash, METIS, and METIS with migration)
+with two cross-shard mechanisms (relay and broker).
+
+| Experiment | Shards x validators | Rate per second | Runs |
+|---|---|---|---|
+| Non-sharded PBFT reference | 1 x 64 | 4000 | 12 |
+| Main comparison, two repeats | 8 x 8 | 4000 | 144 |
+| Shard count | 4 x 16 and 16 x 4 | 4000 | 144 |
+| Load | 8 x 8 | 1000, 2000 and 8000 | 216 |
+| Cross-shard ratio 0.5 and 0.8 | 8 x 8 | 4000 | 144 |
+| Hotspot that moves every 25 or 5 seconds | 8 x 8 | 4000 | 144 |
+| Committee of 4 validators | 4 x 4 and 8 x 4 | 4000 | 144 |
+
 ## Throughput
 
 Throughput is the slope of the number of confirmed transactions over time between 10% and 90% of them. The time to the last
