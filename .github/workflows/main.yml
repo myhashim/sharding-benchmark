@@ -9,7 +9,8 @@ on:
       nodes: { description: Validators in a shard, default: "8" }
       rate: { description: Transactions sent per second, default: "4000" }
       slow: { description: Slowdown of the emulated clock, default: "4" }
-run-name: Main comparison, ${{ inputs.shards }} x ${{ inputs.nodes }}, ${{ inputs.rate }} per second
+      variant: { description: "Workload variant (none, ratio50, ratio80, hot25 or hot5)", default: "none" }
+run-name: Main comparison, ${{ inputs.shards }} x ${{ inputs.nodes }}, ${{ inputs.rate }} per second, variant ${{ inputs.variant }}
 permissions:
   contents: read
 jobs:
@@ -53,11 +54,15 @@ jobs:
       N: ${{ inputs.nodes }}
       RATE: ${{ inputs.rate }}
       SLOW: ${{ inputs.slow }}
+      VARIANT: ${{ inputs.variant }}
+      SUFFIX: ${{ inputs.variant != 'none' && format('-{0}', inputs.variant) || '' }}
     steps:
       - uses: actions/download-artifact@v4
         with: { pattern: "{emulator,windows-*}", merge-multiple: true }
       - run: tar xzf emulator.tgz && tar xzf "$W.tgz" && rm ./*.tgz
-      - run: bash emulator/bench/designs.sh "windows/$W" "$S" "$N" "$RATE" "$SLOW" "$REPEAT" out
+      - if: inputs.variant != 'none'
+        run: python3 emulator/bench/variants.py "windows/$W" "$VARIANT" "$S" "$RATE"
+      - run: bash emulator/bench/designs.sh "windows/$W$SUFFIX" "$S" "$N" "$RATE" "$SLOW" "$REPEAT" out
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: "summary-${{ matrix.window }}-${{ matrix.repeat }}", path: "out/*/summary.json" }
