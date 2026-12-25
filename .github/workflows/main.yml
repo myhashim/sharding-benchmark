@@ -1,0 +1,81 @@
+name: Main comparison
+# Runs the six designs on every window. All designs of one window and repeat run on the same machine.
+on:
+  workflow_dispatch:
+    inputs:
+      windows: { description: Windows, default: '["2016_1","2016_2","2016_3","2016_4","2020_1","2020_2","2020_3","2020_4","2024_1","2024_2","2024_3","2024_4"]' }
+      repeats: { description: Repeats, default: "[1, 2]" }
+      shards: { description: Shards, default: "8" }
+      nodes: { description: Validators in a shard, default: "8" }
+      rate: { description: Transactions sent per second, default: "4000" }
+      slow: { description: Slowdown of the emulated clock, default: "4" }
+run-name: Main comparison, ${{ inputs.shards }} x ${{ inputs.nodes }}, ${{ inputs.rate }} per second
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: "1.22.5", cache: false }
+      - run: bash setup.sh
+      - run: tar czf emulator.tgz emulator/{emulator.bin,bench,broker,paramsConfig.json}
+      - uses: actions/upload-artifact@v4
+        with: { name: emulator, path: emulator.tgz }
+  windows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      matrix: { era: ["2016", "2020", "2024"] }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install numpy==2.2.6 pandas==2.2.3 pyarrow==19.0.1 pymetis==2025.2.2
+      - run: python3 bench/windows.py --era ${{ matrix.era }} --out windows
+      - run: for w in windows/*; do tar czf "$(basename "$w").tgz" "$w"; done
+      - uses: actions/upload-artifact@v4
+        with: { name: "windows-${{ matrix.era }}", path: "*.tgz" }
+  run:
+    needs: [build, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        window: ${{ fromJSON(inputs.windows) }}
+        repeat: ${{ fromJSON(inputs.repeats) }}
+    env:
+      W: ${{ matrix.window }}
+      REPEAT: ${{ matrix.repeat }}
+      S: ${{ inputs.shards }}
+      N: ${{ inputs.nodes }}
+      RATE: ${{ inputs.rate }}
+      SLOW: ${{ inputs.slow }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { pattern: "{emulator,windows-*}", merge-multiple: true }
+      - run: tar xzf emulator.tgz && tar xzf "$W.tgz" && rm ./*.tgz
+      - run: bash emulator/bench/designs.sh "windows/$W" "$S" "$N" "$RATE" "$SLOW" "$REPEAT" out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "summary-${{ matrix.window }}-${{ matrix.repeat }}", path: "out/*/summary.json" }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: raw-${{ matrix.window }}-${{ matrix.repeat }}
+          path: |
+            out/*/log.txt.gz
+            out/*/expTest/result/supervisor_measureOutput/*.csv
+  collect:
+    needs: run
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { pattern: "summary-*", path: summaries }
+      - run: python3 bench/collect.py summaries results.csv | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with: { name: results, path: results.csv }
