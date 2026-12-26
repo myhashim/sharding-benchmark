@@ -1,0 +1,30 @@
+diff --git a/consensus_shard/pbft_all/pbftOutside_modCLPABroker.go b/consensus_shard/pbft_all/pbftOutside_modCLPABroker.go
+index 78a5d0d..d12b945 100644
+--- a/consensus_shard/pbft_all/pbftOutside_modCLPABroker.go
++++ b/consensus_shard/pbft_all/pbftOutside_modCLPABroker.go
+@@ -97,2 +97,4 @@ func (cbom *CLPABrokerOutsideModule) handleAccountStateAndTxMsg(content []byte)
+ 	}
++	cbom.cdm.CollectLock.Lock() // messages of several shards can arrive at the same time
++	defer cbom.cdm.CollectLock.Unlock()
+ 	cbom.cdm.AccountStateTx[at.FromShard] = at
+@@ -101,5 +103,3 @@ func (cbom *CLPABrokerOutsideModule) handleAccountStateAndTxMsg(content []byte)
+ 	if len(cbom.cdm.AccountStateTx) == int(cbom.pbftNode.pbftChainConfig.ShardNums)-1 {
+-		cbom.cdm.CollectLock.Lock()
+ 		cbom.cdm.CollectOver = true
+-		cbom.cdm.CollectLock.Unlock()
+ 		cbom.pbftNode.pl.Plog.Printf("S%dN%d has added all accoutStateandTx~~~\n", cbom.pbftNode.ShardID, cbom.pbftNode.NodeID)
+diff --git a/consensus_shard/pbft_all/pbftOutside_moduleCLPA.go b/consensus_shard/pbft_all/pbftOutside_moduleCLPA.go
+index 9ce17c7..2d23e0e 100644
+--- a/consensus_shard/pbft_all/pbftOutside_moduleCLPA.go
++++ b/consensus_shard/pbft_all/pbftOutside_moduleCLPA.go
+@@ -128,2 +128,4 @@ func (crom *CLPARelayOutsideModule) handleAccountStateAndTxMsg(content []byte) {
+ 	}
++	crom.cdm.CollectLock.Lock() // messages of several shards can arrive at the same time
++	defer crom.cdm.CollectLock.Unlock()
+ 	crom.cdm.AccountStateTx[at.FromShard] = at
+@@ -132,5 +134,3 @@ func (crom *CLPARelayOutsideModule) handleAccountStateAndTxMsg(content []byte) {
+ 	if len(crom.cdm.AccountStateTx) == int(crom.pbftNode.pbftChainConfig.ShardNums)-1 {
+-		crom.cdm.CollectLock.Lock()
+ 		crom.cdm.CollectOver = true
+-		crom.cdm.CollectLock.Unlock()
+ 		crom.pbftNode.pl.Plog.Printf("S%dN%d has added all accoutStateandTx~~~\n", crom.pbftNode.ShardID, crom.pbftNode.NodeID)

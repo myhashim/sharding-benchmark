@@ -2,7 +2,7 @@
 
 This benchmark compares account placement and cross-shard mechanisms for sharded blockchains under identical conditions.
 It uses [BlockEmulator](https://github.com/HuangLab-SYSU/block-emulator) (commit ef9d180, MIT licence, by HuangLab, Sun Yat-sen University).
-`setup.sh` downloads that version, applies the changes in `emulator.patch`, `slowdown.patch`, `placement-network.patch` and `migration.patch`, builds it and runs the unit tests.
+`setup.sh` downloads that version, applies the changes in `emulator.patch`, `slowdown.patch`, `placement-network.patch`, `migration.patch` and `accounts-lock.patch`, builds it and runs the unit tests.
 
 ## Changes to BlockEmulator
 
@@ -24,6 +24,7 @@ It uses [BlockEmulator](https://github.com/HuangLab-SYSU/block-emulator) (commit
 | Clients follow a fixed schedule in all designs, and latency counts from the time a transaction is due | Clients stopped sending during a migration, which hid the waiting time |
 | Votes that arrive early are kept until their round | They were dropped, so a validator that was busy with a migration fell behind for the rest of the run |
 | The database is closed after the last block is stored | Validators could crash while they stopped |
+| The table of received accounts is locked | Two shards that sent accounts at the same moment could stop the run (once in 948 runs) |
 
 Runs with the same seed use the same workload, placement decisions and jitter draws. They are not identical to the millisecond,
 because the validators are real processes that the operating system schedules.
@@ -50,7 +51,7 @@ with two cross-shard mechanisms (relay and broker).
 
 | Experiment | Shards x validators | Rate per second | Runs |
 |---|---|---|---|
-| Non-sharded PBFT reference | 1 x 64 | 4000 | 12 |
+| Non-sharded PBFT reference (slowdown 12) | 1 x 64 | 4000 | 12 |
 | Main comparison, two repeats | 8 x 8 | 4000 | 144 |
 | Shard count | 4 x 16 and 16 x 4 | 4000 | 144 |
 | Load | 8 x 8 | 1000, 2000 and 8000 | 216 |
