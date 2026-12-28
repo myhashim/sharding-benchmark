@@ -15,6 +15,7 @@ a.add_argument("--rate", type=int, default=2000); a.add_argument("--seed", type=
 a.add_argument("--port", type=int, default=19000, help="first port. Runs at the same time need ports 5000 apart")
 a.add_argument("--slow", type=int, default=1, help="stretch the emulated clock by this factor")
 a.add_argument("--set", action="append", default=[], help="extra emulator setting, for example Delay=50")
+a.add_argument("--brokers", type=int, help="use the list brokers_N.txt of the window, 10 accounts if not given")
 a.add_argument("--limit", type=int, default=1500, help="stop after this many emulated seconds"); a.add_argument("--out", required=True)
 a = a.parse_args()
 if a.window: a.data = f"{a.window}/replay.csv"
@@ -29,6 +30,7 @@ os.makedirs(out)
 cfg = json.load(open(f"{here}/paramsConfig.json"))
 cfg.update(ConsensusMethod=METHODS[a.method], TotalDataSize=a.txs, InjectSpeed=a.rate, DatasetFile=data, TxBatchSize=a.rate, PbftViewChangeTimeOut=60000, Seed=a.seed, Slowdown=a.slow, LinkBandwidth=-1,
            PlacementFile=os.path.abspath(f"{a.window}/placement_{a.shards}.csv") if a.placement == "metis" and a.shards > 1 else "")
+if a.brokers: cfg["BrokerNum"] = a.brokers
 for kv in a.set:
     k, v = kv.split("=")
     if k not in cfg: sys.exit(f"unknown setting {k}")
@@ -39,7 +41,7 @@ ip["2147483647"] = {"0": f"127.0.0.1:{a.port}"}
 json.dump(ip, open(f"{out}/ipTable.json", "w"))
 
 # the emulator reads its broker list from here
-if a.window: os.makedirs(f"{out}/broker"); shutil.copy(f"{a.window}/brokers.txt", f"{out}/broker/broker")
+if a.window: os.makedirs(f"{out}/broker"); shutil.copy(f"{a.window}/brokers{f'_{a.brokers}' if a.brokers else ''}.txt", f"{out}/broker/broker")
 else: os.symlink(f"{here}/broker", f"{out}/broker")
 
 def cpu_times():
@@ -69,7 +71,7 @@ for p in nodes + [sup]:
     p.wait()
 
 r = dict(method=a.method, placement=a.placement, window=os.path.basename(a.window.rstrip("/")) if a.window else "sample",
-         shards=a.shards, nodes=a.nodes, txs=a.txs, rate=a.rate, seed=a.seed, slow=a.slow, settings=" ".join(a.set),
+         shards=a.shards, nodes=a.nodes, txs=a.txs, rate=a.rate, seed=a.seed, slow=a.slow, brokers=cfg["BrokerNum"], settings=" ".join(a.set),
          finished=finished, crashed=crashed, seconds=round(time.time() - t0), cores=os.cpu_count(),
          cpu=next((l.split(":")[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), platform.machine()),
          cpu_mean=round(sum(busy)/len(busy), 3), cpu_over_90=round(sum(b > .9 for b in busy)/len(busy), 3),
