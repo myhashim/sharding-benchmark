@@ -7,7 +7,8 @@ on:
       eras: { description: Eras, default: '["2016", "2020", "2024"]' }
       windows: { description: Windows of each era, default: "[1, 2, 3, 4]" }
       only: { description: "Run only the designs that match this pattern (. runs all)", default: "." }
-run-name: Additional test ${{ inputs.test }}, eras ${{ inputs.eras }}, windows ${{ inputs.windows }}, designs ${{ inputs.only }}
+      slow: { description: Slowdown of the emulated clock, default: "4" }
+run-name: Additional test ${{ inputs.test }}, eras ${{ inputs.eras }}, windows ${{ inputs.windows }}, designs ${{ inputs.only }}, slowdown ${{ inputs.slow }}
 permissions:
   contents: read
 jobs:
@@ -51,11 +52,12 @@ jobs:
       W: ${{ matrix.era }}-${{ matrix.window }}
       TEST: ${{ inputs.test }}
       ONLY: ${{ inputs.only }}
+      SLOW: ${{ inputs.slow }}
     steps:
       - uses: actions/download-artifact@v4
         with: { pattern: "{emulator,windows-${{ matrix.era }}}", merge-multiple: true }
       - run: tar xzf emulator.tgz && tar xzf "$W.tgz" && rm ./*.tgz
-      - run: bash emulator/bench/extra_designs.sh "$TEST" "windows/$W" out "$ONLY"
+      - run: bash emulator/bench/extra_designs.sh "$TEST" "windows/$W" out "$ONLY" "$SLOW"
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: "summary-${{ matrix.era }}-${{ matrix.window }}-1", path: "out/*/summary.json" }
