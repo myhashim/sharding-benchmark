@@ -59,6 +59,22 @@ with two cross-shard mechanisms (relay and broker).
 | Hotspot that moves every 25 or 5 seconds | 8 x 8 | 4000 | 144 |
 | Committee of 4 validators | 4 x 4 and 8 x 4 | 4000 | 144 |
 
+## Additional tests
+
+The workflow *Additional tests* runs three more tests with 8 shards of 8 validators on four windows of each era (240 runs).
+`bench/extra_windows.py` builds their workloads and checks them against `bench/extra_windows.sha256`. `bench/extra_designs.sh` runs the designs.
+
+| Test | Setting | Rate per second | Runs |
+|---|---|---|---|
+| migration | METIS without migration and with migration every 25, 50 or 100 seconds, 400,000 transfers, relay and broker | 2000 | 96 |
+| brokers | 20, 40 or 80 brokers with hash and METIS placement | 4000 | 72 |
+| tokens | Six designs on plain transfers and direct token transfers | 4000 | 72 |
+
+The 2016 windows of the migration test start at block 1,850,000. The migration test sets `GOGC=50` to use less memory.
+The token test assumes that each shard keeps the token balances of its own accounts.
+
+The results of all runs are in `results/all_runs.csv` (948 runs) and `results/additional_runs.csv` (240 runs).
+
 ## Throughput
 
 Throughput is the slope of the number of confirmed transactions over time between 10% and 90% of them. The time to the last
