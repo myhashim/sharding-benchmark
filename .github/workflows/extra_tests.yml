@@ -1,0 +1,80 @@
+name: Additional tests
+# Runs the migration, broker or token test. All designs of one window run on the same machine.
+on:
+  workflow_dispatch:
+    inputs:
+      test: { description: Test, type: choice, options: [migration, brokers, tokens] }
+      eras: { description: Eras, default: '["2016", "2020", "2024"]' }
+      windows: { description: Windows of each era, default: "[1, 2, 3, 4]" }
+      only: { description: "Run only the designs that match this pattern (. runs all)", default: "." }
+run-name: Additional test ${{ inputs.test }}, eras ${{ inputs.eras }}, windows ${{ inputs.windows }}, designs ${{ inputs.only }}
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: "1.22.5", cache: false }
+      - run: bash setup.sh
+      - run: tar czf emulator.tgz emulator/{emulator.bin,bench,broker,paramsConfig.json}
+      - uses: actions/upload-artifact@v4
+        with: { name: emulator, path: emulator.tgz }
+  windows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      matrix: { era: "${{ fromJSON(inputs.eras) }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install numpy==2.2.6 pandas==2.2.3 pyarrow==19.0.1 pymetis==2025.2.2
+      - run: python3 bench/extra_windows.py --test ${{ inputs.test }} --era ${{ matrix.era }} --out windows
+      - run: |
+          for w in windows/*/; do   # windows/2024m_1/ becomes windows/2024-1
+            n="${{ matrix.era }}-${w: -2:1}"; mv "$w" "windows/$n"; tar czf "$n.tgz" "windows/$n"
+          done
+      - uses: actions/upload-artifact@v4
+        with: { name: "windows-${{ matrix.era }}", path: "*.tgz" }
+  run:
+    needs: [build, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        era: ${{ fromJSON(inputs.eras) }}
+        window: ${{ fromJSON(inputs.windows) }}
+    env:
+      W: ${{ matrix.era }}-${{ matrix.window }}
+      TEST: ${{ inputs.test }}
+      ONLY: ${{ inputs.only }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { pattern: "{emulator,windows-${{ matrix.era }}}", merge-multiple: true }
+      - run: tar xzf emulator.tgz && tar xzf "$W.tgz" && rm ./*.tgz
+      - run: bash emulator/bench/extra_designs.sh "$TEST" "windows/$W" out "$ONLY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "summary-${{ matrix.era }}-${{ matrix.window }}-1", path: "out/*/summary.json" }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: raw-${{ matrix.era }}-${{ matrix.window }}-1
+          path: |
+            out/*/log.txt.gz
+            out/*/expTest/result/supervisor_measureOutput/*.csv
+  collect:
+    needs: run
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { pattern: "summary-*", path: summaries }
+      - run: python3 bench/collect.py summaries results.csv | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: (echo; echo '```'; cat results.csv; echo '```') >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with: { name: results, path: results.csv }
