@@ -1,0 +1,25 @@
+name: Additional workloads
+# Builds and checks the workload windows of the migration, broker and token tests. It does not run any design.
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix: { test: [migration, brokers, tokens], era: ["2016", "2020", "2024"] }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install numpy==2.2.6 pandas==2.2.3 pyarrow==19.0.1 pymetis==2025.2.2
+      - run: |
+          set -o pipefail
+          python3 bench/extra_windows.py --test ${{ matrix.test }} --era ${{ matrix.era }} --out windows | tee log.txt
+      - if: always()
+        run: (echo '```'; cat log.txt; echo '```') >> "$GITHUB_STEP_SUMMARY"
+      - run: for w in windows/*/; do tar czf "$(basename "$w").tgz" "$w"; done
+      - uses: actions/upload-artifact@v4
+        with: { name: "extra-${{ matrix.test }}-${{ matrix.era }}", path: "*.tgz" }
