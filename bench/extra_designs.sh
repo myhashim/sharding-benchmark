@@ -9,6 +9,7 @@ RATE=4000
 # placement, method, number of brokers, seconds between migrations. Only the CLPA methods migrate.
 case $TEST in
   migration) RATE=2000
+    export GOGC=50   # clears unused memory twice as often, because these long runs came close to the 16 GB of the machine
     DESIGNS=("metis Relay 10 50" "metis CLPA 10 25" "metis CLPA 10 50" "metis CLPA 10 100"
              "metis Broker 10 50" "metis CLPA_Broker 10 25" "metis CLPA_Broker 10 50" "metis CLPA_Broker 10 100") ;;
   brokers) DESIGNS=("hash Broker 20 50" "metis Broker 20 50" "hash Broker 40 50" "metis Broker 40 50" "hash Broker 80 50" "metis Broker 80 50") ;;
