@@ -68,8 +68,14 @@ def check_tokens(d, day):
     s3 = pafs.S3FileSystem(anonymous=True, region="us-east-2")
     f = ds.dataset(f"{w.SOURCE.replace('/transactions/', '/token_transfers/')}date={day}/", filesystem=s3, format="parquet")
     t = f.to_table(columns=["transaction_hash", "from_address", "to_address"], filter=ds.field("block_number") <= int(d.block.max())).to_pandas()
-    seen = set(zip(t.transaction_hash, t.from_address.str.lower(), t.to_address.str.lower())); k = d[d.token]
-    return round(float(np.mean([x in seen for x in zip(k.hash, k.sender, k.receiver)])), 4)
+    k = d[d.token]; clean = lambda x: x.astype(str).str.lower().str.removeprefix("0x")
+    key = lambda h, a, b: list(zip(clean(h), clean(a).str[-40:], clean(b).str[-40:]))     # some tables pad addresses to 32 bytes
+    ours, theirs = key(k.hash, k.sender, k.receiver), set(key(t.transaction_hash, t.from_address, t.to_address))
+    hashes = {x[0] for x in theirs}; found = [x in theirs for x in ours]
+    print(f"{day} archive has {len(t):,} token transfers, {sum(x[0] in hashes for x in ours):,} of {len(ours):,} transactions found, "
+          f"{sum(found):,} with the same sender and receiver", flush=True)
+    if len(t): print("example from the archive", t.iloc[0].to_dict(), "example from the window", ours[0], flush=True)
+    return sum(found) / max(len(ours), 1)
 
 def early_start(d, need, step=50_000):
     """The latest multiple of `step` blocks with at least `need` transfers from it to the end of the data."""
