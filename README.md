@@ -75,6 +75,13 @@ The token test assumes that each shard keeps the token balances of its own accou
 
 The results of all runs are in `results/all_runs.csv` (948 runs) and `results/additional_runs.csv` (240 runs).
 
+## Load balance
+
+The workflow *Load balance* runs `bench/load.py`. It counts the block entries that each design puts on every shard, without running
+the emulator. The result is in `results/load_balance.csv`. The column `max_to_mean` is the load of the busiest shard divided by the
+average load. A value of 0 brokers means relay processing. The two migration designs are left out, because their placement changes
+during a run.
+
 ## Throughput
 
 Throughput is the slope of the number of confirmed transactions over time between 10% and 90% of them. The time to the last
