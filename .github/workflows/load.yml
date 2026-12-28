@@ -1,0 +1,21 @@
+name: Load balance
+# Counts the block entries of every shard for each design. It does not run the emulator.
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  load:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: { era: ["2016", "2020", "2024"] }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install numpy==2.2.6 pandas==2.2.3 pyarrow==19.0.1 pymetis==2025.2.2
+      - run: python3 bench/load.py --era ${{ matrix.era }} --out load_${{ matrix.era }}.csv
+      - run: (echo '```'; cat load_${{ matrix.era }}.csv; echo '```') >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with: { name: "load-${{ matrix.era }}", path: "load_*.csv" }
