@@ -82,6 +82,12 @@ the emulator. The result is in `results/load_balance.csv`. The column `max_to_me
 average load. A value of 0 brokers means relay processing. The two migration designs are left out, because their placement changes
 during a run.
 
+## Workload measures
+
+The workflow *Workload measures* runs `bench/workload.py`. It measures account reuse and the cross-shard share of each window under
+hash placement, METIS from history and METIS with perfect knowledge, without running the emulator. It uses the placement rules of
+`bench/windows.py`. The result is in `results/workload.csv`. The rows named `long` use a history of 1,200,000 transfers.
+
 ## Throughput
 
 Throughput is the slope of the number of confirmed transactions over time between 10% and 90% of them. The time to the last
