@@ -1,0 +1,26 @@
+name: Reviewer check
+# Follows the reviewer steps of README.md on a new machine, from an empty folder to the comparison with the published results.
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: "1.22.5", cache: false }
+      - run: python3 bench/headline.py | tee headline.txt
+      - run: bash setup.sh
+      - run: python3 -m venv env
+      - run: env/bin/pip install numpy==2.2.6 pandas==2.2.3 pyarrow==19.0.1 pymetis==2025.2.2
+      - run: env/bin/python bench/windows.py --era 2016 --out windows
+      - run: env/bin/python bench/windows.py --era 2024 --out windows
+      - run: python3 bench/check.py | tee check.txt
+        shell: bash
+      - if: always()
+        run: cat check.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: reviewer-check, path: "*.txt\ncheck/*/summary.json" }
