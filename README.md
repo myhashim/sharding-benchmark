@@ -4,6 +4,35 @@ This benchmark compares account placement and cross-shard mechanisms for sharded
 It uses [BlockEmulator](https://github.com/HuangLab-SYSU/block-emulator) (commit ef9d180, MIT licence, by HuangLab, Sun Yat-sen University).
 `setup.sh` downloads that version, applies the changes in `emulator.patch`, `slowdown.patch`, `placement-network.patch`, `migration.patch` and `accounts-lock.patch`, builds it and runs the unit tests.
 
+## Guide for reviewers
+
+**1. Recompute the main numbers of the paper (one second).** This reads the published result tables and needs only Python 3.
+
+    python3 bench/headline.py
+
+It prints the best and the worst design of every era. The gaps are 161%, 15% and 13% with 10 brokers, 181%, 27% and 37% with up to
+80 brokers, and 141%, 11% and 16% in the test with token transfers.
+
+**2. Repeat four runs (about one hour).** This needs Ubuntu 24.04 with 4 processor cores, 16 GB of memory, Go 1.22, `python3-venv` and
+internet access. Run these commands in the main folder of this repository.
+
+    bash setup.sh
+    python3 -m venv env
+    env/bin/pip install numpy==2.2.6 pandas==2.2.3 pyarrow==19.0.1 pymetis==2025.2.2
+    env/bin/python bench/windows.py --era 2016 --out windows
+    env/bin/python bench/windows.py --era 2024 --out windows
+    python3 bench/check.py
+
+The last command compares hash placement with relay and with broker processing on one window of 2016 and one of 2024. It prints each
+new value beside the published one. Throughput and average latency should be within 5% and the cross-shard ratio within 0.5
+percentage points. Broker processing should be much faster than relay processing in 2016 and only slightly faster in 2024.
+
+The values are not identical on every machine, because the validators are real processes. The two repeats of the main comparison differ
+by less than 1% in throughput.
+
+**3. Repeat everything.** Copy this repository to your own GitHub account and start the workflows *Main comparison* and *Additional
+tests* in the Actions tab. The workflow *Reviewer check* runs steps 1 and 2 on a new GitHub machine.
+
 ## Changes to BlockEmulator
 
 | Change | Reason |
